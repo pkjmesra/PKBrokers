@@ -1,0 +1,32 @@
+{
+  "6532952": {
+    "instrument_token": 6532952,
+    "trading_symbol": "TCS",
+    "tick_count": 1,
+    "ohlcv": {
+      "timestamp": "2026-06-07T11:44:22.532127+05:30",
+      "open": 3550.0,
+      "high": 3550.0,
+      "low": 3550.0,
+      "close": 3550.0,
+      "volume": 0,
+      "oi": 0
+    },
+    "last_update": "2026-06-07T11:44:22.532127+05:30"
+  },
+  "256265": {
+    "instrument_token": 256265,
+    "trading_symbol": "RELIANCE",
+    "tick_count": 7,
+    "ohlcv": {
+      "timestamp": "2026-06-07T11:44:45.788087+05:30",
+      "open": 2570.0,
+      "high": 2570.0,
+      "low": 2500.0,
+      "close": 2505.0,
+      "volume": 0,
+      "oi": 0
+    },
+    "last_update": "2026-06-07T11:44:45.788087+05:30"
+  }
+}
