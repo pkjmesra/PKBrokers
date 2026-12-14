@@ -206,6 +206,7 @@ class TickHealthMonitor:
         self._recovery_cooldown = RECOVERY_COOLDOWN_SECONDS  # Don't recover more than once per 2 minutes
         self._consecutive_failures = 0
         self._max_consecutive_failures = MAX_CONSECUTIVE_FAILURES
+        self._queue_warning_lock = threading.Lock()
         
         # Tracking for warning intervals (to avoid spam)
         self._last_warning_time = 0
@@ -226,10 +227,16 @@ class TickHealthMonitor:
     
     def signal_queue_backlog(self, queue_size):
         """Called when main queue backlog is critical."""
-        if time.time() - self._last_queue_warning_time > self._queue_warning_interval:
-            self.logger.error(f"🚨 Queue backlog {queue_size} – triggering recovery")
-            self._last_queue_warning_time = time.time()
-            self._trigger_recovery()
+        with self._queue_warning_lock:
+            if time.time() - self._last_queue_warning_time > self._queue_warning_interval:
+                self._last_queue_warning_time = time.time()
+                # Log a warning; do NOT restart the client for transient backpressure.
+                self.logger.warning(
+                    f"⚠️ Watcher queue backlog {queue_size}/{OPTIMAL_MAX_QUEUE_SIZE} "
+                    f"({queue_size / OPTIMAL_MAX_QUEUE_SIZE:.0%}) — consumers are behind"
+                )
+                self.logger.error(f"🚨 Queue backlog {queue_size} – triggering recovery")
+                self._trigger_recovery()
 
     def start(self):
         """Start the health monitor thread."""
@@ -441,9 +448,6 @@ class TickHealthMonitor:
         - Re-initialize the client with the SAME token batches
         - Create the SAME number of new processes (not more)
         """
-        if self._recovering:
-            return
-        
         if not self._should_attempt_recovery():
             return
         
@@ -457,8 +461,10 @@ class TickHealthMonitor:
         self.logger.warning("⚠️ ⚠️ Triggering recovery...")
         self._last_recovery_time = time.time()
         self.stats['recovery_count'] += 1
-        self._recovery_attempts += 1
+        if self._recovering:
+            return
         self._recovering = True
+        self._recovery_attempts += 1
         if self._recovery_attempts < self._max_recovery_attempts:
             self.logger.error(f"🛑 🛑 🛑 🛑 ❌ {self._recovery_attempts} recovery attempt failures! Manual intervention may be needed.")
         else:
@@ -504,8 +510,8 @@ class TickHealthMonitor:
                 self.logger.info(f"Recreating WebSocket client with {len(self.watcher.token_batches)} batches")
                 
                 from PKDevTools.classes.Environment import PKEnvironment
-                if self.ws_stop_event is not None:
-                    self.ws_stop_event.clear()
+                if self.watcher.ws_stop_event is not None:
+                    self.watcher.ws_stop_event.clear()
                 self.watcher.client = ZerodhaWebSocketClient(
                     enctoken=PKEnvironment().KTOKEN,
                     user_id=self.watcher.user_id if hasattr(self.watcher, 'user_id') else "",
@@ -1751,6 +1757,9 @@ class KiteTokenWatcher:
                     tick = self._watcher_queue.get(timeout=0.05)
                 except Empty:
                     tick = None
+                except (ValueError, EOFError, OSError):
+                    # Queue closed while consumers still running — shutdown in progress
+                    break
 
                 if tick and isinstance(tick, Tick):
                     if self.client:

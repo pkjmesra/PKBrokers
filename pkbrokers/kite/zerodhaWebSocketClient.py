@@ -985,12 +985,12 @@ class ZerodhaWebSocketClient:
         except:
             pass
 
-        # Close the queue to unblock any waiting gets
-        try:
-            self.data_queue.close()
-            self.data_queue.join_thread()
-        except Exception:
-            pass
+        # # Close the queue to unblock any waiting gets
+        # try:
+        #     self.data_queue.close()
+        #     self.data_queue.join_thread()
+        # except Exception:
+        #     pass
         for i, p in enumerate(self.ws_processes):
             if p and p.is_alive():
                 p.join(timeout=10)
