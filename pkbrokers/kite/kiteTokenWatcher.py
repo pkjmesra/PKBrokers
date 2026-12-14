@@ -504,7 +504,8 @@ class TickHealthMonitor:
                 self.logger.info(f"Recreating WebSocket client with {len(self.watcher.token_batches)} batches")
                 
                 from PKDevTools.classes.Environment import PKEnvironment
-                
+                if self.ws_stop_event is not None:
+                    self.ws_stop_event.clear()
                 self.watcher.client = ZerodhaWebSocketClient(
                     enctoken=PKEnvironment().KTOKEN,
                     user_id=self.watcher.user_id if hasattr(self.watcher, 'user_id') else "",
@@ -788,9 +789,10 @@ class JSONFileWriter:
 
     def start(self, kite_instruments={}):
         """Start the JSON writer process only once"""
-        if self._started:
+        if self._started and self.process and self.process.is_alive():
             self.logger.warning("⚠️ JSON writer already started, ignoring duplicate start")
             return
+        self._started = True
         
         # Check if another instance is already running
         if self._check_already_running():
@@ -1208,7 +1210,7 @@ class JSONFileWriter:
         self.stop_event.set()
         if self.process and self.process.is_alive():
             self.process.join(timeout=5)
-        
+        self._started = False
         # Clean up PID file
         try:
             pid_file = self.json_file_path + ".pid"
@@ -1404,6 +1406,8 @@ class KiteTokenWatcher:
                     self.client.stop()
                     # Recreate and start
                     local_secrets = PKEnvironment().allSecrets
+                    if self.ws_stop_event is not None:
+                        self.ws_stop_event.clear()
                     self.client = ZerodhaWebSocketClient(
                         enctoken=os.environ.get("KTOKEN", local_secrets.get("KTOKEN", "")),
                         user_id=os.environ.get("KUSER", local_secrets.get("KUSER", "")),

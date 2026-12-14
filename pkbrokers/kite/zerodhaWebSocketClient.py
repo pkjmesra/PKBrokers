@@ -142,8 +142,6 @@ class WebSocketProcess:
         self.websocket_index = websocket_index
         self.data_queue = data_queue
         self.stop_event = stop_event
-        self.watcher_queue = watcher_queue
-        self.data_queue = watcher_queue
         self.last_consume_time = None
         self.log_level = log_level
         self.logger = None
@@ -582,6 +580,8 @@ class ZerodhaWebSocketClient:
     def __init__(self, enctoken, user_id, api_key="kitefront", token_batches=[], 
                  watcher_queue=None, db_conn=None, ws_stop_event=None):
         self.watcher_queue = watcher_queue
+        self.watcher_queue = watcher_queue
+        self.data_queue = watcher_queue
         self.enctoken = enctoken
         self.user_id = user_id
         self.api_key = api_key
