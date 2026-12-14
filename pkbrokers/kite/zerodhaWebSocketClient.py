@@ -142,6 +142,7 @@ class WebSocketProcess:
         self.websocket_index = websocket_index
         self.data_queue = data_queue
         self.stop_event = stop_event
+        self.watcher_queue = watcher_queue
         self.last_consume_time = None
         self.log_level = log_level
         self.logger = None
