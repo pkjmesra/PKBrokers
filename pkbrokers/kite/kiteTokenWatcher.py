@@ -1275,7 +1275,8 @@ class KiteTokenWatcher:
         CRITICAL: _tick_batch is a dictionary, not defaultdict(list), ensuring only
         one tick per instrument_token by design (key overwrites on new ticks).
         """
-        self._watcher_queue = watcher_queue or Queue(maxsize=OPTIMAL_MAX_QUEUE_SIZE)
+        self.mp_ctx = multiprocessing.get_context("spawn")
+        self._watcher_queue = watcher_queue or self.mp_ctx.Queue(maxsize=OPTIMAL_MAX_QUEUE_SIZE)
         self._db_queue = multiprocessing.Queue(maxsize=OPTIMAL_MAX_QUEUE_SIZE)
         self._json_queue = multiprocessing.Queue(maxsize=OPTIMAL_MAX_QUEUE_SIZE)
         self._processing_thread = None
@@ -1746,6 +1747,8 @@ class KiteTokenWatcher:
                     tick = None
 
                 if tick and isinstance(tick, Tick):
+                    if self.client:
+                        self.client.last_consume_time = time.time()
                     # Record tick for health monitor immediately
                     if self.health_monitor:
                         self.health_monitor.record_tick(

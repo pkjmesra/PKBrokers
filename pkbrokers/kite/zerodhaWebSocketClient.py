@@ -143,6 +143,8 @@ class WebSocketProcess:
         self.data_queue = data_queue
         self.stop_event = stop_event
         self.watcher_queue = watcher_queue
+        self.data_queue = watcher_queue
+        self.last_consume_time = None
         self.log_level = log_level
         self.logger = None
         self.websocket = None
@@ -554,6 +556,7 @@ def websocket_process_worker(args):
         token_batch=token_batch,
         websocket_index=websocket_index,
         data_queue=data_queue,
+        watcher_queue=data_queue,
         stop_event=stop_event,
         log_level=log_level,
         token_refresh_callback=token_refresh_callback,
