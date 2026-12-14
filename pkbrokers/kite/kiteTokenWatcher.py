@@ -1278,7 +1278,9 @@ class KiteTokenWatcher:
         one tick per instrument_token by design (key overwrites on new ticks).
         """
         self.mp_ctx = multiprocessing.get_context("spawn")
-        self._watcher_queue = watcher_queue or self.mp_ctx.Queue(maxsize=OPTIMAL_MAX_QUEUE_SIZE)
+        self._watcher_queue = watcher_queue or PKJoinableQueue(
+            maxsize=OPTIMAL_MAX_QUEUE_SIZE, ctx=self.mp_ctx
+        )
         self._db_queue = multiprocessing.Queue(maxsize=OPTIMAL_MAX_QUEUE_SIZE)
         self._json_queue = multiprocessing.Queue(maxsize=OPTIMAL_MAX_QUEUE_SIZE)
         self._processing_thread = None
