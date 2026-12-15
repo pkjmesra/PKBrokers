@@ -602,7 +602,7 @@ class KiteInstruments:
 
     def _filter_instrument(self, instrument: Instrument) -> bool:
         """
-        Include every NSE cash-market equity instrument and no derivatives or indices.
+        Filter instruments based on criteria for equity trading.
 
         Args:
             instrument: Instrument object to filter
@@ -610,18 +610,50 @@ class KiteInstruments:
         Returns:
             bool: True if instrument should be included, False otherwise
 
-        Instrument CSV fields are authoritative; the external NSE symbol list can lag
-        newly listed instruments and must not decide subscription coverage.
+        Filter Criteria:
+            - NSE exchange and segment
+            - Equity instrument type (EQ)
+            - Valid name
+            - Either in NSE symbol list or is an NSE index
         """
-        is_nse_equity = (
+        nse_symbols = self._get_nse_trading_symbols()
+
+        indices_conditions = (
+            instrument.exchange == "NSE"
+            and instrument.segment == "INDICES"
+            and instrument.instrument_type == "EQ"
+        ) or instrument.instrument_token in [NIFTY_50, BSE_SENSEX]
+        basic_conditions = (
             instrument.exchange == "NSE"
             and instrument.segment == "NSE"
             and instrument.instrument_type == "EQ"
+            and instrument.name is not None
         )
-        if is_nse_equity:
-            self._filtered_trading_symbols.append(instrument.tradingsymbol)
-            self.kite_instruments[instrument.instrument_token] = instrument
-        return is_nse_equity
+        if nse_symbols:
+            normalized_symbol = (
+                instrument.tradingsymbol.replace("-BE", "")
+                .replace("-BZ", "")
+                .replace("-SM", "")
+                .replace("ST", "")
+                .replace("EQ", "")
+            )
+            should_include = (
+                basic_conditions and normalized_symbol in nse_symbols
+            ) or indices_conditions
+            if should_include:
+                self._filtered_trading_symbols.append(normalized_symbol)
+                self.kite_instruments[instrument.instrument_token] = instrument
+            return should_include
+
+        return (
+            basic_conditions
+            and "-" not in instrument.tradingsymbol
+            and 1 <= instrument.lot_size <= 100
+            and "ETF" not in instrument.tradingsymbol
+            and instrument.tradingsymbol[0].isupper()
+            if instrument.tradingsymbol
+            else False
+        )
 
     def fetch_instruments(self, reTrial=False) -> List[Instrument]:
         """

@@ -32,6 +32,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 from pkbrokers.kite.instruments import Instrument, KiteInstruments
+from pkbrokers.kite.zerodhaWebSocketClient import ZerodhaWebSocketClient
 from PKDevTools.classes.PKDateUtilities import PKDateUtilities
 
 class TestKiteInstruments(unittest.TestCase):
@@ -115,6 +116,111 @@ class TestKiteInstruments(unittest.TestCase):
         self.assertEqual(len(instruments), 2)
         self.assertEqual(instruments[0].tradingsymbol, "RELIANCE")
         self.assertEqual(instruments[1].tradingsymbol, "TCS")
+
+    def test_filter_instrument_uses_nse_symbol_universe(self):
+        self.instruments._get_nse_trading_symbols = MagicMock(
+            return_value=["RELIANCE", "TCS"]
+        )
+        self.instruments._filtered_trading_symbols = []
+        self.instruments.kite_instruments = {}
+
+        equity = self.sample_instruments[0]
+        unrelated_equity = Instrument(
+            instrument_token=11111,
+            exchange_token="OTHER",
+            tradingsymbol="UNLISTED",
+            name="Unlisted Security",
+            last_price=10.0,
+            expiry=None,
+            strike=None,
+            tick_size=0.05,
+            lot_size=1,
+            instrument_type="EQ",
+            segment="NSE",
+            exchange="NSE",
+            last_updated=datetime.now().isoformat(),
+        )
+        nse_index = self.sample_instruments[1]
+
+        self.assertTrue(self.instruments._filter_instrument(equity))
+        self.assertFalse(self.instruments._filter_instrument(unrelated_equity))
+        self.assertTrue(self.instruments._filter_instrument(nse_index))
+        self.assertEqual(
+            set(self.instruments.kite_instruments),
+            {equity.instrument_token, nse_index.instrument_token},
+        )
+
+    def test_filter_reduces_10334_nse_eq_rows_to_supported_universe(self):
+        symbol_universe = [f"SYMBOL{index}" for index in range(500)]
+        self.instruments._get_nse_trading_symbols = MagicMock(
+            return_value=symbol_universe
+        )
+        self.instruments._filtered_trading_symbols = []
+        self.instruments.kite_instruments = {}
+
+        selected_tokens = []
+        for index in range(10334):
+            symbol = (
+                symbol_universe[index]
+                if index < len(symbol_universe)
+                else f"OUTSIDE{index}"
+            )
+            instrument = Instrument(
+                instrument_token=100000 + index,
+                exchange_token=str(index),
+                tradingsymbol=symbol,
+                name=symbol,
+                last_price=10.0,
+                expiry=None,
+                strike=None,
+                tick_size=0.05,
+                lot_size=1,
+                instrument_type="EQ",
+                segment="NSE",
+                exchange="NSE",
+                last_updated=datetime.now().isoformat(),
+            )
+            if self.instruments._filter_instrument(instrument):
+                selected_tokens.append(instrument.instrument_token)
+
+        self.assertEqual(len(selected_tokens), 500)
+        self.assertLessEqual(
+            (len(selected_tokens) + 2999) // 3000,
+            3,
+        )
+
+    def test_symbol_lookup_fallback_overflow_is_rejected_explicitly(self):
+        self.instruments._get_nse_trading_symbols = MagicMock(return_value=[])
+        tokens = []
+        for index in range(10334):
+            symbol = f"SYMBOL{index}"
+            instrument = Instrument(
+                instrument_token=100000 + index,
+                exchange_token=str(index),
+                tradingsymbol=symbol,
+                name=symbol,
+                last_price=10.0,
+                expiry=None,
+                strike=None,
+                tick_size=0.05,
+                lot_size=1,
+                instrument_type="EQ",
+                segment="NSE",
+                exchange="NSE",
+                last_updated=datetime.now().isoformat(),
+            )
+            if self.instruments._filter_instrument(instrument):
+                tokens.append(instrument.instrument_token)
+
+        self.assertEqual(len(tokens), 10334)
+        with self.assertRaisesRegex(
+            ValueError, r"three-connection limit \(10334 instruments\)"
+        ):
+            ZerodhaWebSocketClient(
+                enctoken="valid-enctoken",
+                user_id="AB12345",
+                token_batches=[tokens],
+            )
 
     def test_store_instruments(self):
         """Test instrument storage"""
