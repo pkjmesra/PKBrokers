@@ -53,9 +53,10 @@ jobs:
     steps:
 
     - name: Mask sensitive outputs
+      env:
+        KITE_TOKEN: ${{ inputs.kiteToken || secrets.KTOKEN }}
       run: |
-        # Mask the token output from inputs
-        echo "::add-mask::${{ inputs.kiteToken || secrets.KTOKEN }}"
+        echo "::add-mask::$KITE_TOKEN"
 
     - name: Checkout PKBrokers code
       uses: actions/checkout@v4
@@ -129,12 +130,14 @@ jobs:
         echo "Created .env.dev file"
 
     - name: Create session file
+      env:
+        TEL_SESSION_DATA: ${{ secrets.TEL_SESSION_DATA }}
       run: |
-        echo ${{ env.TEL_SESSION_DATA }} | base64 -d > user_session.session
+        printf '%s' "$TEL_SESSION_DATA" | base64 -d > user_session.session
         chmod 600 user_session.session
         cp .env.dev pkbrokers/kite/examples/.env.dev
         cd pkbrokers/kite/examples/
-        echo ${{ env.TEL_SESSION_DATA }} | base64 -d > user_session.session
+        printf '%s' "$TEL_SESSION_DATA" | base64 -d > user_session.session
         chmod 600 user_session.session
 
     - name: Run Instruments update
@@ -144,10 +147,7 @@ jobs:
         python pkkite.py --instruments --verbose
 
     - name: Send notification about the completion
-      shell: bash
-      env:
-          THIS_KITE_TOKEN: ${{ github.event.inputs.kiteToken || secrets.KTOKEN }}
       run: |
         cp .env.dev pkbrokers/kite/examples/.env.dev
         cd pkbrokers/kite/examples/
-        python3 -c "import os; from PKDevTools.classes.Telegram import send_message; send_message('✅ Successfully finished updating instruments update with valid Kite token:(' + os.environ['THIS_KITE_TOKEN'] + ')\n');"
+        python3 -c "from PKDevTools.classes.Telegram import send_message; send_message('✅ Successfully finished updating NSE instruments.\\n');"

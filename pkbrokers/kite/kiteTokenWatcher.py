@@ -47,18 +47,16 @@ import sys
 import threading
 import time
 import pytz
-import fcntl
 import pickle
 import threading
-from concurrent.futures import ThreadPoolExecutor
-from collections import defaultdict
+from types import SimpleNamespace
 
 # Define IST timezone once
 IST = pytz.timezone('Asia/Kolkata')
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta
-from queue import Empty, Queue
+from queue import Empty, Full
 from typing import Any, Dict, List, Optional, Tuple
 
 from PKDevTools.classes import Archiver, log
@@ -73,8 +71,13 @@ from pkbrokers.kite.zerodhaWebSocketClient import ZerodhaWebSocketClient
 from pkbrokers.kite.tickSaver import TickSaver
 from pkbrokers.kite.inMemoryCandleStore import get_candle_store
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
 # Optimal batch size depends on your tick frequency
-OPTIMAL_TOKEN_BATCH_SIZE = 500  # Zerodha allows max 500 instruments in one batch
+OPTIMAL_TOKEN_BATCH_SIZE = 3000  # Kite supports up to 3000 instruments per connection
 JSON_WRITER_BATCH_SIZE = 1000  # batch size for processing ticks
 BATCH_SIZE = 500          # process 500 ticks before flushing
 BATCH_INTERVAL = 1.0      # or every second
@@ -87,16 +90,14 @@ JSON_PROCESS_SPIN_OFF_WAIT_TIME_SEC = 1
  # backpressure instead of solving the root cause. So, let's
  # keep it to 10k
 OPTIMAL_MAX_QUEUE_SIZE = 32767 if sys.platform.startswith("darwin") else 100000
-JSON_SAVE_INTERVAL = 120
+JSON_SAVE_INTERVAL = 5
 DATA_QUEUE_LOG_INTERVAL = 60
-STALE_THRESHOLD_SECONDS = 120
+STALE_THRESHOLD_SECONDS = 300
 TRIGGER_RECOVERY_STALE_PERCENTAGE_THRESHOLD = 10
 # Add absolute stale count trigger (e.g., 300 instruments)
 TRIGGER_RECOVERY_STALE_ABSOLUTE = 250
 RECOVERY_COOLDOWN_SECONDS = 120  # Don't triggers recovery more than once every 2 minutes
 MAX_CONSECUTIVE_FAILURES = 5
-MIN_INSTRUMENTS_FOR_MONITOR = 500  # Minimum instruments before health monitor activates
-SECONDS_BETWEEN_WARNINGS = 30
 INSTRUMENT_COUNT_LOG_INTERVAL = 300
 HEALTH_CHECK_INTERVAL = 10
 CLIENT_WATCHDOG_HEALTH_CHECK_INTERVAL = 60
@@ -173,14 +174,7 @@ def ensure_ist_datetime(dt_value):
 
 class TickHealthMonitor:
     """
-    Monitors tick reception health across all registered instruments.
-    Triggers warnings and recovery actions if no ticks received for too long.
-
-    1. _get_total_instruments() to never return 0
-    2. fallback recovery when no instruments are registered
-    3. cooldown period to prevent recovery spam
-    4. per-WebSocket-process health monitoring
-    5. force recovery after prolonged silence
+    Monitor aggregate feed activity and recover when all WebSocket batches stall.
     """
     
     def __init__(self, watcher, stale_threshold_seconds: int = STALE_THRESHOLD_SECONDS):
@@ -193,9 +187,8 @@ class TickHealthMonitor:
         """
         self.watcher = watcher
         self.stale_threshold = stale_threshold_seconds
-        self.last_tick_time = {}  # instrument_token -> last tick timestamp
         self.last_any_tick_time = time.time()
-        self.last_any_tick_time_per_process = {}  # websocket_index -> last tick timestamp
+        self.ticks_received = 0
         self.logger = default_logger()
         self._monitor_thread = None
         self._stop_event = threading.Event()
@@ -208,10 +201,6 @@ class TickHealthMonitor:
         self._max_consecutive_failures = MAX_CONSECUTIVE_FAILURES
         self._queue_warning_lock = threading.Lock()
         
-        # Tracking for warning intervals (to avoid spam)
-        self._last_warning_time = 0
-        self._warning_interval = SECONDS_BETWEEN_WARNINGS  # seconds between warnings
-        
         # Stats for diagnostics
         self.stats = {
             'start_time': time.time(),
@@ -219,9 +208,6 @@ class TickHealthMonitor:
             'warnings_count': 0,
             'last_health_check': 0,
         }
-        # Track per-batch health
-        self.batch_last_tick_time = {}  # batch_index -> last tick timestamp
-        self._batch_lock = threading.Lock()  # Thread-safe updates
         self._last_queue_warning_time = 0
         self._queue_warning_interval = 30
     
@@ -235,8 +221,7 @@ class TickHealthMonitor:
                     f"⚠️ Watcher queue backlog {queue_size}/{OPTIMAL_MAX_QUEUE_SIZE} "
                     f"({queue_size / OPTIMAL_MAX_QUEUE_SIZE:.0%}) — consumers are behind"
                 )
-                self.logger.error(f"🚨 Queue backlog {queue_size} – triggering recovery")
-                self._trigger_recovery()
+                self.stats['warnings_count'] += 1
 
     def start(self):
         """Start the health monitor thread."""
@@ -261,16 +246,13 @@ class TickHealthMonitor:
     def record_tick(self, instrument_token: int, websocket_index: int = None, batch_index: int = None):
         """Record that a tick was received for an instrument."""
         current_time = time.time()
-        self.last_tick_time[instrument_token] = current_time
         self.last_any_tick_time = current_time
+        self.ticks_received += 1
         
-        if websocket_index is not None:
-            self.last_any_tick_time_per_process[websocket_index] = current_time
-        
-        # Track per-batch health
         if batch_index is not None:
-            with self._batch_lock:
-                self.batch_last_tick_time[batch_index] = current_time
+            client = getattr(self.watcher, "client", None)
+            if client and hasattr(client, "update_batch_tick_time"):
+                client.update_batch_tick_time(batch_index)
         
         # Reset recovery attempts on successful tick reception
         if self._recovery_attempts > 0:
@@ -282,28 +264,8 @@ class TickHealthMonitor:
         if self._recovering:
             self._recovering = False
     
-    def _get_stale_instruments(self) -> list:
-        """Get list of instruments that haven't received ticks recently."""
-        if not self.last_tick_time:
-            return []
-        
-        current_time = time.time()
-        stale = []
-        
-        for token, last_time in self.last_tick_time.items():
-            if current_time - last_time > self.stale_threshold:
-                stale.append(token)
-        
-        return stale
-    
     def _get_total_instruments(self) -> int:
-        """
-        Get total number of registered instruments.
-        
-        Never returns 0 - if no instruments are registered,
-        returns a default positive number to ensure monitor runs.
-        """
-        # Try token_batches first
+        """Return the number of subscribed instruments, if known."""
         if hasattr(self.watcher, 'token_batches') and self.watcher.token_batches:
             total = sum(len(batch) for batch in self.watcher.token_batches)
             if total > 0:
@@ -314,15 +276,7 @@ class TickHealthMonitor:
             instrument_count = self.watcher.shared_stats.get('instrument_count', 0)
             if instrument_count > 0:
                 return instrument_count
-        
-        # Try last_tick_time keys
-        if self.last_tick_time:
-            return len(self.last_tick_time)
-        
-        # If all else fails, return a default positive number
-        # This ensures the monitor doesn't skip checks
-        # Return 1 so percentage calculation won't divide by zero
-        return 1
+        return 0
     
     def _get_dead_websocket_processes(self) -> List[int]:
         """Check which WebSocket processes are dead."""
@@ -342,45 +296,7 @@ class TickHealthMonitor:
                 # If ws_processes is not iterable (e.g. a Mock), ignore it.
                 pass
 
-        # Also check if any process hasn't sent ticks recently
-        current_time = time.time()
-        for process_idx, last_tick_time in self.last_any_tick_time_per_process.items():
-            if current_time - last_tick_time > self.stale_threshold:
-                if process_idx not in dead:
-                    dead.append(process_idx)
-        
         return dead
-    
-    def _log_warning(self, stale_count: int, total_count: int):
-        """Log warning about stale instruments (with rate limiting) - only during market hours."""
-        from PKDevTools.classes.PKDateUtilities import PKDateUtilities
-        
-        # Only log warnings during market hours
-        if not PKDateUtilities.isTradingTime():
-            # Reset warning timer to avoid logging when market reopens
-            self._last_warning_time = time.time()
-            return
-        
-        current_time = time.time()
-        if current_time - self._last_warning_time >= self._warning_interval:
-            self._last_warning_time = current_time
-            self.stats['warnings_count'] += 1
-            
-            # Get additional context
-            is_holiday, holiday_name = PKDateUtilities.isTodayHoliday()
-            
-            if is_holiday:
-                self.logger.debug(f"📅 Holiday ({holiday_name}) - No ticks expected")
-                return
-            
-            # Check for dead WebSocket processes
-            dead_processes = self._get_dead_websocket_processes()
-            dead_info = f", dead WS processes: {dead_processes}" if dead_processes else ""
-            
-            self.logger.warning(
-                f"⚠️ TICK HEALTH WARNING: {stale_count}/{total_count} instruments have not received ticks "
-                f"for {self.stale_threshold} seconds. Last tick received {current_time - self.last_any_tick_time:.1f}s ago{dead_info}."
-            )
     
     def _should_attempt_recovery(self) -> bool:
         """
@@ -521,16 +437,19 @@ class TickHealthMonitor:
                     ws_stop_event=self.watcher.ws_stop_event,
                 )
                 
-                # Start the new client
-                self.watcher.client.start()
+                # Keep the health monitor responsive while the client monitors its workers.
+                self.watcher._client_start_thread = threading.Thread(
+                    target=self.watcher._start_client,
+                    daemon=True,
+                    name="WebSocketClient",
+                )
+                self.watcher._client_start_thread.start()
                 self.logger.info("✅ WebSocket client restarted successfully")
             else:
                 self.logger.error("🛑 🛑 🛑 🛑 Cannot recover - no token batches available")
             
             # Step 5: Reset tracking
-            self.last_tick_time.clear()
             self.last_any_tick_time = time.time()
-            self.last_any_tick_time_per_process.clear()
             self._recovery_attempts = 0
             
         except Exception as e:
@@ -579,45 +498,12 @@ class TickHealthMonitor:
         except Exception as e:
             self.logger.error(f"🛑 🛑 🛑 🛑 Token refresh failed: {e}")
 
-    def _get_unhealthy_batches(self, current_time: float) -> List[int]:
-        """
-        Identify batches that have not received ticks recently.
-        
-        This is critical because one slow batch can keep the system alive
-        while other batches are completely dead.
-        
-        Returns:
-            List of batch indices that are unhealthy
-        """
-        if not hasattr(self.watcher, 'client') or not self.watcher.client:
-            return []
-        
-        # Try to get batch times from the client first
-        if hasattr(self.watcher.client, 'get_batch_last_tick_times'):
-            batch_times = self.watcher.client.get_batch_last_tick_times()
-            unhealthy = []
-            for batch_idx, last_time in batch_times.items():
-                if current_time - last_time > self.stale_threshold:
-                    unhealthy.append(batch_idx)
-            return unhealthy
-        
-        # Fallback: use local batch tracking
-        with self._batch_lock:
-            unhealthy = []
-            for batch_idx, last_time in self.batch_last_tick_time.items():
-                if current_time - last_time > self.stale_threshold:
-                    unhealthy.append(batch_idx)
-            return unhealthy
-
     def _monitor_loop(self):
-        """Main monitoring loop with enhanced diagnostics - FIXED for slow batches."""
+        """Recover from prolonged feed-wide silence during market hours."""
         last_health_check = time.time()
         health_check_interval = HEALTH_CHECK_INTERVAL  # Check every 10 seconds
         last_instrument_count_log = 0
         instrument_count_log_interval = INSTRUMENT_COUNT_LOG_INTERVAL
-        
-        # Track per-batch health
-        self.batch_last_tick_time = {}  # batch_index -> last tick timestamp
         
         while not self._stop_event.is_set():
             try:
@@ -626,7 +512,10 @@ class TickHealthMonitor:
                 # Log instrument count periodically
                 if current_time - last_instrument_count_log > instrument_count_log_interval:
                     total = self._get_total_instruments()
-                    self.logger.info(f"Health monitor: {total} instruments registered, {len(self.last_tick_time)} with ticks")
+                    self.logger.info(
+                        f"Health monitor: {total} instruments registered, "
+                        f"{self.ticks_received} ticks processed"
+                    )
                     last_instrument_count_log = current_time
                 
                 # Periodic health check
@@ -646,30 +535,11 @@ class TickHealthMonitor:
                     
                     # If market is closed, reset timers and skip checks
                     if is_holiday or is_weekend or not is_market_open:
-                        # Reset last tick time to avoid false alarms
                         self.last_any_tick_time = current_time
-                        self.last_tick_time.clear()
-                        with self._batch_lock:
-                            self.batch_last_tick_time.clear()
                         if self._recovering:
                             self._recovering = False
                         time.sleep(health_check_interval)
                         continue
-                    
-                    # Get total instruments (never returns 0)
-                    total_instruments = self._get_total_instruments()
-                    
-                    # ========== NEW: Check batch-level health ==========
-                    # Even if ticks are arriving, they might all be from one batch
-                    unhealthy_batches = self._get_unhealthy_batches(current_time)
-                    
-                    if unhealthy_batches:
-                        self.logger.error(
-                            f"🛑 🛑 🛑 🛑 ❌ {len(unhealthy_batches)} WebSocket batches are unhealthy "
-                            f"(no ticks in {self.stale_threshold}s): {unhealthy_batches}"
-                        )
-                        self._trigger_recovery()
-                        continue  # Skip further checks, recover immediately
                     
                     # ========== EXISTING: Check any ticks at all ==========
                     time_since_last_any_tick = current_time - self.last_any_tick_time
@@ -682,33 +552,15 @@ class TickHealthMonitor:
                             f"Dead processes: {dead_processes}"
                         )
                         self._trigger_recovery()
-                    else:
-                        # ========== EXISTING: Check individual instruments ==========
-                        stale_instruments = self._get_stale_instruments()
-                        
-                        if stale_instruments and total_instruments > 0:
-                            stale_percentage = (len(stale_instruments) / total_instruments * 100)
-                            self._log_warning(len(stale_instruments), total_instruments)
-                            
-                            # If more than threshold % of instruments are stale, trigger recovery
-                            if (stale_percentage > TRIGGER_RECOVERY_STALE_PERCENTAGE_THRESHOLD or 
-                                len(stale_instruments) > TRIGGER_RECOVERY_STALE_ABSOLUTE):
-                                self.logger.error(
-                                    f"🛑 🛑 🛑 🛑 {stale_percentage:.1f}% of instruments ({len(stale_instruments)} of {total_instruments} instruments) are stale! Triggering recovery..."
-                                )
-                                self._trigger_recovery()
-                            elif stale_percentage > 10:
-                                self.logger.debug(f"{stale_percentage:.1f}% instruments stale - monitoring")
-                    
                     # Check for dead WebSocket processes
                     dead_processes = self._get_dead_websocket_processes()
-                    if dead_processes:
+                    if dead_processes and len(dead_processes) == len(self.watcher.client.ws_processes):
                         self.logger.warning(f"⚠️ Dead WebSocket processes detected: {dead_processes}")
                         self._trigger_recovery()
                         
                 time.sleep(1)
 
-            except SystemExit:
+            except SystemExit as e:
                 self.stop()
                 self.logger.error(f"🛑 🛑 🛑 🛑 🛑 🛑 🛑 🛑 Health monitor stopped. Forced Exit: {e} 🛑 🛑 🛑 🛑")
                 raise  # Allow sys.exit() to propagate and stop the monitor
@@ -727,10 +579,6 @@ class JSONFileWriter:
     def __init__(
         self, json_file_path, max_queue_size=0, log_level=0, writer_id=None
     ):
-        # Set spawn context globally
-        multiprocessing.set_start_method(
-            "spawn" if sys.platform.startswith("darwin") else "spawn", force=True
-        )
         self.json_file_path = json_file_path
         self.writer_id = writer_id or f"writer_{os.getpid()}"
         self.lock_file = json_file_path + ".lock"
@@ -755,9 +603,19 @@ class JSONFileWriter:
         lock_fd = None
         try:
             # Open lock file for writing (creates if doesn't exist)
-            lock_fd = open(self.lock_file, 'w')
-            # Acquire exclusive lock (blocks until acquired)
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            os.makedirs(os.path.dirname(os.path.abspath(self.lock_file)), exist_ok=True)
+            lock_fd = open(self.lock_file, 'a+b')
+            if fcntl is not None:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            elif os.name == "nt":
+                import msvcrt
+
+                lock_fd.seek(0)
+                if os.fstat(lock_fd.fileno()).st_size == 0:
+                    lock_fd.write(b"\0")
+                    lock_fd.flush()
+                lock_fd.seek(0)
+                msvcrt.locking(lock_fd.fileno(), msvcrt.LK_LOCK, 1)
             self.logger.debug(f"Lock acquired by {self.writer_id}")
             yield
         except Exception as e:
@@ -767,7 +625,13 @@ class JSONFileWriter:
             if lock_fd:
                 try:
                     # Release lock
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    if fcntl is not None:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    elif os.name == "nt":
+                        import msvcrt
+
+                        lock_fd.seek(0)
+                        msvcrt.locking(lock_fd.fileno(), msvcrt.LK_UNLCK, 1)
                     lock_fd.close()
                     self.logger.debug(f"Lock released by {self.writer_id}")
                 except Exception as e:
@@ -793,26 +657,31 @@ class JSONFileWriter:
                 self.logger.error(f"🛑 🛑 🛑 🛑 Error reading PID file: {e}")
         return False
 
-    def start(self, kite_instruments={}):
+    def start(self, kite_instruments=None):
         """Start the JSON writer process only once"""
         if self._started and self.process and self.process.is_alive():
             self.logger.warning("⚠️ JSON writer already started, ignoring duplicate start")
             return
-        self._started = True
         
         # Check if another instance is already running
         if self._check_already_running():
             self.logger.error("🛑 🛑 🛑 🛑 Cannot start - another JSON writer instance is running")
-            return
+            raise RuntimeError(f"Another JSON writer is already running for {self.json_file_path}")
         
-        self._started = True
+        self.kite_instruments = kite_instruments or {}
+        self.stop_event.clear()
         self.process = self.mp_context.Process(target=self._writer_loop)
         self.process.daemon = True
-        self.kite_instruments = kite_instruments
-        self.process.start()
+        try:
+            self.process.start()
+        except Exception:
+            self.process = None
+            raise
+        self._started = True
         
         # Write PID file
         try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.json_file_path)), exist_ok=True)
             with open(self.json_file_path + ".pid", 'w') as f:
                 f.write(str(self.process.pid))
         except Exception as e:
@@ -909,6 +778,7 @@ class JSONFileWriter:
         """
         Write data to file atomically using a temporary file
         """
+        os.makedirs(os.path.dirname(os.path.abspath(self.json_file_path)), exist_ok=True)
         temp_file = self.json_file_path + ".tmp." + self.writer_id
         
         try:
@@ -1010,6 +880,14 @@ class JSONFileWriter:
             except Exception as e:
                 self.logger.error(f"🛑 🛑 🛑 🛑 Error loading JSON file: {e}")
 
+        if self.kite_instruments:
+            valid_tokens = {str(token) for token in self.kite_instruments}
+            data = {
+                str(token): row
+                for token, row in data.items()
+                if str(token) in valid_tokens
+            }
+
         last_save_time = time.time()
         save_interval = JSON_SAVE_INTERVAL
         last_log_time = time.time()
@@ -1017,7 +895,8 @@ class JSONFileWriter:
         processed_count = 0
         validation_counter = 0  # For periodic validation
 
-        while not self.stop_event.is_set() or not self.data_queue.empty():
+        stopping = False
+        while not stopping:
             try:
                 # Process MULTIPLE ticks per iteration (batch processing)
                 ticks_processed_this_loop = 0
@@ -1026,7 +905,7 @@ class JSONFileWriter:
                 
                 while ticks_processed_this_loop < batch_size:
                     try:
-                        tick_data = self.data_queue.get_nowait()
+                        tick_data = self.data_queue.get(timeout=0.1)
                         
                         # CRITICAL FIX: Validate tick_data is dict, not tuple
                         if isinstance(tick_data, tuple):
@@ -1041,6 +920,8 @@ class JSONFileWriter:
                             self.logger.warning(f"⚠️ Skipping invalid tick data type: {type(tick_data)}")
                             
                     except Empty:
+                        if self.stop_event.is_set():
+                            stopping = True
                         break
                     except Exception as e:
                         self.logger.error(f"🛑 🛑 🛑 🛑 Error getting tick from queue: {e}")
@@ -1075,8 +956,8 @@ class JSONFileWriter:
                         self.logger.debug(f"JSON writer queue size: {queue_size}")
                     last_log_time = current_time
 
-                # Small sleep to prevent CPU spinning
-                time.sleep(0.01)  # REDUCED from 0.05
+                if not temp_batch and not stopping:
+                    time.sleep(0.01)
 
             except Exception as e:
                 self.logger.error(f"🛑 🛑 🛑 🛑 JSON writer error: {e}")
@@ -1091,97 +972,126 @@ class JSONFileWriter:
     def _update_instrument_data(self, data, tick_data):
         """Update instrument data with latest tick information"""
         instrument_token = str(tick_data["instrument_token"])  # Ensure string key
+        tick_timestamp = ensure_ist_datetime(
+            tick_data.get("timestamp", datetime.now(IST))
+        )
+        timestamp_iso = tick_timestamp.isoformat()
+        last_price = float(tick_data.get("last_price") or 0)
+        if last_price <= 0:
+            return
+
+        existing = data.get(instrument_token)
+        current_timestamp = None
+        if existing:
+            try:
+                current_timestamp = ensure_ist_datetime(
+                    existing["ohlcv"]["timestamp"]
+                )
+            except (KeyError, TypeError, ValueError):
+                current_timestamp = None
+
+        if current_timestamp and tick_timestamp.date() < current_timestamp.date():
+            return
+
+        new_trading_day = (
+            current_timestamp is not None
+            and tick_timestamp.date() != current_timestamp.date()
+        )
+        if new_trading_day:
+            data.pop(instrument_token)
 
         if instrument_token not in data:
             # Initialize new instrument entry            
             try:
                 trading_symbol = "NA"
                 trading_symbol = self.kite_instruments[int(instrument_token)].tradingsymbol
-            except BaseException:
+            except (KeyError, TypeError, ValueError, AttributeError):
                 if int(instrument_token) in NIFTY_50:
                     trading_symbol = "NIFTY 50"
                 elif int(instrument_token) in BSE_SENSEX:
                     trading_symbol = "SENSEX"
-                pass
             data[instrument_token] = {
                 "instrument_token": int(instrument_token),
                 "trading_symbol": trading_symbol,
                 "ohlcv": {
-                    "open": tick_data["open_price"],
-                    "high": tick_data["high_price"],
-                    "low": tick_data["low_price"],
-                    "close": tick_data["last_price"],
+                    "open": tick_data.get("open_price") or last_price,
+                    "high": tick_data.get("high_price") or last_price,
+                    "low": tick_data.get("low_price") or last_price,
+                    "close": last_price,
                     "volume": tick_data.get("day_volume", 0),
-                    "timestamp": ensure_ist_datetime(tick_data["timestamp"]).isoformat(),
+                    "timestamp": timestamp_iso,
                 },
-                "prev_day_close": tick_data["prev_day_close"],
-                "buy_quantity": tick_data["buy_quantity"],
-                "sell_quantity": tick_data["sell_quantity"],
-                "oi": tick_data["oi"],
+                "prev_day_close": tick_data.get("prev_day_close", 0),
+                "buy_quantity": tick_data.get("buy_quantity", 0),
+                "sell_quantity": tick_data.get("sell_quantity", 0),
+                "oi": tick_data.get("oi", 0),
                 "market_depth": tick_data.get("depth", {"bid": [], "ask": []}),
-                "last_updated": ensure_ist_datetime(tick_data.get("timestamp", datetime.now(IST))).isoformat(),
+                "last_updated": timestamp_iso,
                 "tick_count": 0,
             }
 
+        if current_timestamp and tick_timestamp < current_timestamp:
+            return
+
         # Update OHLCV
         current_ohlcv = data[instrument_token]["ohlcv"]
-        current_price = tick_data["last_price"]
+        current_price = last_price
+        open_price = float(tick_data.get("open_price") or 0)
+        high_price = float(tick_data.get("high_price") or 0)
+        low_price = float(tick_data.get("low_price") or 0)
 
-        # Update high and low
-        if current_price > current_ohlcv["high"]:
-            current_ohlcv["high"] = current_price
-        if current_price < current_ohlcv["low"]:
-            current_ohlcv["low"] = current_price
+        if open_price > 0:
+            current_ohlcv["open"] = open_price
+        current_ohlcv["high"] = max(
+            float(current_ohlcv.get("high") or current_price),
+            high_price,
+            current_price,
+        )
+        current_ohlcv["low"] = min(
+            float(current_ohlcv.get("low") or current_price),
+            low_price or current_price,
+            current_price,
+        )
 
         # Update close and volume
         current_ohlcv["close"] = current_price
-        current_ohlcv["volume"] = tick_data.get("day_volume", 0)
-        current_ohlcv["timestamp"] = ensure_ist_datetime(tick_data["timestamp"]).isoformat()
+        current_ohlcv["volume"] = max(
+            int(current_ohlcv.get("volume") or 0),
+            int(tick_data.get("day_volume") or 0),
+        )
+        current_ohlcv["timestamp"] = timestamp_iso
 
         # Update OI, buy_quantity, sell_quantity, prev_day_close
-        data[instrument_token]["oi"] = tick_data["oi"]
-        data[instrument_token]["buy_quantity"] = tick_data["buy_quantity"]
-        data[instrument_token]["sell_quantity"] = tick_data["sell_quantity"]
-        data[instrument_token]["prev_day_close"] = tick_data["prev_day_close"]
+        data[instrument_token]["oi"] = tick_data.get("oi", 0)
+        data[instrument_token]["buy_quantity"] = tick_data.get("buy_quantity", 0)
+        data[instrument_token]["sell_quantity"] = tick_data.get("sell_quantity", 0)
+        data[instrument_token]["prev_day_close"] = tick_data.get("prev_day_close", 0)
 
         # Update market depth (always use latest depth)
         if "depth" in tick_data and tick_data["depth"]:
             data[instrument_token]["market_depth"] = tick_data["depth"]
 
         # Update metadata
-        data[instrument_token]["last_updated"] = ensure_ist_datetime(tick_data.get("timestamp", datetime.now(IST))).isoformat()
+        data[instrument_token]["last_updated"] = timestamp_iso
         data[instrument_token]["tick_count"] += 1
 
     def add_batch(self, tick_data_list):
-        """Add multiple tick data entries to the write queue as a batch."""
+        """Add valid ticks while preserving backpressure instead of dropping data."""
         if not tick_data_list:
             return True
-        
-        try:
-            # Validate each item in batch is a dict
-            valid_count = 0
-            for tick_data in tick_data_list:
-                if isinstance(tick_data, dict) and 'instrument_token' in tick_data:
-                    for attempt in range(3):
-                        try:
-                            self.data_queue.put(tick_data, timeout=0.1)
-                            break
-                        except Exception:
-                            if attempt == 2:
-                                self.logger.warning("JSON writer queue full, dropping tick")
-                    valid_count += 1
-                else:
-                    self.logger.warning(f"⚠️ Skipping invalid tick in batch: {type(tick_data)}")
-            
-            if valid_count == 0:
-                self.logger.warning("⚠️ No valid ticks in batch, all skipped")
-                return False
-                
-            return True
-        except Exception as e:
-            self.logger.warning(f"⚠️ JSON writer queue full or error, dropping batch: {e}")
-            return False
-        
+
+        valid_count = 0
+        for tick_data in tick_data_list:
+            if not isinstance(tick_data, dict) or "instrument_token" not in tick_data:
+                self.logger.warning(
+                    f"⚠️ Skipping invalid tick in batch: {type(tick_data)}"
+                )
+                continue
+            self.add_tick(tick_data)
+            valid_count += 1
+
+        return valid_count > 0
+
     def add_tick(self, tick_data):
         """Add tick data to the write queue - auto-convert Tick to dict if needed."""
         # If it's a Tick (namedtuple), convert to dict
@@ -1198,24 +1108,47 @@ class JSONFileWriter:
                 "open_price": tick_data.open_price,
                 "prev_day_close": tick_data.prev_day_close,
                 "timestamp": ensure_ist_datetime(
-                    datetime.fromtimestamp(tick_data.last_trade_timestamp) if tick_data.last_trade_timestamp else tick_data.exchange_timestamp
+                    tick_data.exchange_timestamp
+                    or (
+                        datetime.fromtimestamp(tick_data.last_trade_timestamp)
+                        if tick_data.last_trade_timestamp
+                        else None
+                    )
                 ).isoformat(),
                 "depth": tick_data.depth,
                 "websocket_index": getattr(tick_data, 'websocket_index', -1),
                 "batch_index": getattr(tick_data, 'batch_index', -1),
             }
-        try:
-            self.data_queue.put(tick_data, timeout=0.1)
-            return True
-        except Exception:
-            self.logger.warning("⚠️ JSON writer queue full, dropping tick")
+        if not isinstance(tick_data, dict) or "instrument_token" not in tick_data:
+            self.logger.error("Cannot enqueue invalid tick data")
             return False
+        if not self._started or not self.process:
+            raise RuntimeError("JSON writer must be running before ticks can be enqueued")
+        if not self.process.is_alive():
+            self.logger.error("JSON writer process exited; restarting before enqueue")
+            self.process.join(timeout=0)
+            self._started = False
+            self.start(kite_instruments=self.kite_instruments)
+
+        while not self.stop_event.is_set():
+            if not self.process.is_alive():
+                raise RuntimeError("JSON writer process exited before accepting a tick")
+            try:
+                self.data_queue.put(tick_data, timeout=1)
+                return True
+            except Full:
+                continue
+        raise RuntimeError("JSON writer stopped before accepting a tick")
 
     def stop(self):
         """Stop the JSON writer"""
         self.stop_event.set()
         if self.process and self.process.is_alive():
-            self.process.join(timeout=5)
+            self.process.join(timeout=30)
+            if self.process.is_alive():
+                self.logger.error("JSON writer did not stop after draining its queue")
+                self.process.terminate()
+                self.process.join(timeout=5)
         self._started = False
         # Clean up PID file
         try:
@@ -1230,46 +1163,27 @@ class JSONFileWriter:
 
 class KiteTokenWatcher:
     """
-    A high-performance tick data watcher and processor for Zerodha Kite Connect API.
-    Now includes JSON file writing capability alongside database operations.
-
-    This class manages real-time market data streaming with guaranteed:
-    1. Exactly one tick per instrument_token in each batch (latest tick only)
-    2. Batch processing every 30 seconds (configurable via OPTIMAL_BATCH_TICK_WAIT_TIME_SEC)
-    3. Efficient database operations with proper error handling
-
-    CRITICAL DESIGN FEATURES:
-    - Uses dictionary for _tick_batch to ensure only latest tick per instrument is stored
-    - Fixed-interval timing logic for consistent 30-second processing cycles
-    - Simplified processing pipeline without unnecessary buffering
-    - Comprehensive error handling throughout the data flow
+    Consume ordered WebSocket ticks, update OHLCV state, and persist the latest
+    instrument rows to JSON and optional database storage.
 
     Attributes:
-        _watcher_queue (Queue): Queue for receiving raw ticks from WebSocket
-        _db_queue (Queue): Queue for processed batches ready for database insertion
-        _processing_thread (Thread): Thread for processing raw ticks
-        _db_thread (Thread): Thread for database operations
+        _watcher_queue: Queue for receiving raw ticks from WebSocket
+        _db_queue: Queue for processed batches ready for database insertion
+        _processing_thread: Thread for processing raw ticks
         _shutdown_event (Event): Event signal for graceful shutdown
         token_batches (list): List of token batches for WebSocket subscription
         client (ZerodhaWebSocketClient): WebSocket client instance
         logger (Logger): Logger instance for debugging and monitoring
         _db_instance (ThreadSafeDatabase): Database connection instance
-        _tick_batch (dict): Dictionary storing only the latest tick for each instrument
-        _next_process_time (datetime): Next scheduled batch processing time
-
-    Example:
-        >>> watcher = KiteTokenWatcher(tokens=[256265, 265])
-        >>> watcher.watch()  # Starts watching with 30-second batch intervals
-        >>> watcher.stop()   # Graceful shutdown
-    
-    1. token batch loading with multiple fallback sources
-    2. WebSocket process health monitoring
-    3. shared_stats updates for instrument count
-    4. proper error recovery in watch() method
     """
 
     def __init__(
-        self, tokens=[], watcher_queue=None, client=None, json_output_path=None, shared_stats: dict = None
+        self,
+        tokens=None,
+        watcher_queue=None,
+        client=None,
+        json_output_path=None,
+        shared_stats: dict = None,
     ):
         """
         Initialize the KiteTokenWatcher instance.
@@ -1280,18 +1194,14 @@ class KiteTokenWatcher:
             client (ZerodhaWebSocketClient): Pre-configured WebSocket client.
             json_output_path (str): Path for JSON output file. If None, uses default.
 
-        CRITICAL: _tick_batch is a dictionary, not defaultdict(list), ensuring only
-        one tick per instrument_token by design (key overwrites on new ticks).
         """
         self.mp_ctx = multiprocessing.get_context("spawn")
         self._watcher_queue = watcher_queue or PKJoinableQueue(
             maxsize=OPTIMAL_MAX_QUEUE_SIZE, ctx=self.mp_ctx
         )
         self._db_queue = multiprocessing.Queue(maxsize=OPTIMAL_MAX_QUEUE_SIZE)
-        self._json_queue = multiprocessing.Queue(maxsize=OPTIMAL_MAX_QUEUE_SIZE)
         self._processing_thread = None
-        self._processing_thread2 = None
-        self._processing_thread3 = None
+        self._client_start_thread = None
         self._tick_saver = None
         self._client_watchdog_thread = None
         self._shutdown_event = threading.Event()
@@ -1303,7 +1213,8 @@ class KiteTokenWatcher:
             else int(os.environ["PKDevTools_Default_Log_Level"])
         )
 
-        # Split tokens into batches of max 500 (Zerodha limit)
+        tokens = list(tokens or [])
+        # Split tokens according to the exchange connection limit.
         self.token_batches = [
             tokens[i : i + OPTIMAL_TOKEN_BATCH_SIZE]
             for i in range(0, len(tokens), OPTIMAL_TOKEN_BATCH_SIZE)
@@ -1330,8 +1241,10 @@ class KiteTokenWatcher:
             self.shared_stats.setdefault('start_time', time.time())
 
         # JSON file writer
-        self.json_output_path = json_output_path or os.path.join(
-            Archiver.get_user_data_dir(), "ticks.json"
+        self.json_output_path = (
+            json_output_path
+            or os.environ.get("PKBROKERS_TICKS_PATH")
+            or os.path.join(Archiver.get_user_data_dir(), "ticks.json")
         )
 
         self.json_writer = JSONFileWriter(
@@ -1339,13 +1252,6 @@ class KiteTokenWatcher:
         )
         self.json_writer.setupLogger()
 
-        # CRITICAL: Using dictionary instead of defaultdict(list) ensures only
-        # the latest tick for each instrument_token is stored (key overwrite behavior)
-        self._tick_batch = {}
-
-        self._next_process_time = None
-        self._last_processed_instruments = []
-        self._next_process_log_time = None
         # Initialize in-memory candle store for high-performance candle access
         self._candle_store = get_candle_store(shared_stats=self.shared_stats)
         self._kite_instruments = {}
@@ -1406,10 +1312,15 @@ class KiteTokenWatcher:
     def _watchdog(self):
         """Periodically check WebSocket client health and restart if dead."""
         while not self._shutdown_event.is_set():
-            time.sleep(CLIENT_WATCHDOG_HEALTH_CHECK_INTERVAL)
+            if self._shutdown_event.wait(CLIENT_WATCHDOG_HEALTH_CHECK_INTERVAL):
+                break
             if self.client and hasattr(self.client, 'ws_processes'):
                 alive = any(p.is_alive() for p in self.client.ws_processes)
-                if not alive:
+                client_thread_alive = (
+                    self._client_start_thread
+                    and self._client_start_thread.is_alive()
+                )
+                if not alive and not client_thread_alive:
                     self.logger.warning("WebSocket client appears dead. Restarting...")
                     self.client.stop()
                     # Recreate and start
@@ -1424,8 +1335,18 @@ class KiteTokenWatcher:
                         db_conn=self._db_instance,
                         ws_stop_event=self.ws_stop_event,
                     )
-                    self.client.start()
-            if self.json_writer and not self.json_writer.process.is_alive():
+                    self._client_start_thread = threading.Thread(
+                        target=self._start_client,
+                        daemon=True,
+                        name="WebSocketClient",
+                    )
+                    self._client_start_thread.start()
+            if (
+                self.json_writer
+                and self.json_writer.process
+                and not self.json_writer.process.is_alive()
+                and not self._shutdown_event.is_set()
+            ):
                 self.logger.error("JSON writer process died – restarting")
                 self.json_writer.stop()
                 self.json_writer.start(kite_instruments=self._kite_instruments)
@@ -1454,7 +1375,12 @@ class KiteTokenWatcher:
                 'last_price': tick.last_price or 0,
                 'day_volume': tick.day_volume or 0,
                 'oi': tick.oi or 0,
-                'exchange_timestamp': tick.exchange_timestamp or time.time(),
+                'exchange_timestamp': tick.exchange_timestamp
+                or (
+                    datetime.fromtimestamp(tick.last_trade_timestamp)
+                    if tick.last_trade_timestamp
+                    else time.time()
+                ),
                 'trading_symbol': trading_symbol,
                 'type': 'tick',
                 # Additional fields that process_tick might use
@@ -1523,10 +1449,10 @@ class KiteTokenWatcher:
             tokens = self._fetch_tokens_with_fallback()
             
             if len(tokens) == 0:
-                self.logger.error("🛑 🛑 🛑 🛑 ❌ No tokens could be fetched from any source!")
-                self.logger.warning("⚠️ Will use fallback indices only...")
-                # Use at least indices so we get some data
-                tokens = list(set(NIFTY_50 + BSE_SENSEX + OTHER_INDICES))
+                raise RuntimeError(
+                    "No NSE cash-equity instruments were found; refusing to start "
+                    "an incomplete or index-only capture."
+                )
             
             # Update shared_stats with instrument count
             if self.shared_stats is not None:
@@ -1566,7 +1492,9 @@ class KiteTokenWatcher:
 
         # Start health monitor after client is initialized
         self.user_id = os.environ.get("KUSER", local_secrets.get("KUSER", ""))
-        self.health_monitor = TickHealthMonitor(self, stale_threshold_seconds=STALE_THRESHOLD_SECONDS)
+        self.health_monitor = TickHealthMonitor(
+            self, stale_threshold_seconds=STALE_THRESHOLD_SECONDS * 2
+        )
         self.health_monitor.start()
         
         try:
@@ -1582,22 +1510,19 @@ class KiteTokenWatcher:
             )
             self._processing_thread.start()
 
-            self._processing_thread2 = threading.Thread(
-                target=self._process_ticks, daemon=True, name="TickProcessor2"
-            )
-            self._processing_thread2.start()
-            self._processing_thread3 = threading.Thread(
-                target=self._process_ticks, daemon=True, name="TickProcessor3"
-            )
-            self._processing_thread3.start()
-
             self.logger.debug("Started tick processing and database threads")
-            self.client.start()
+            self._client_start_thread = threading.Thread(
+                target=self._start_client, daemon=True, name="WebSocketClient"
+            )
+            self._client_start_thread.start()
             # Start client watchdog threads
             self._client_watchdog_thread = threading.Thread(
                 target=self._watchdog, daemon=True, name="client_watchdog"
             )
             self._client_watchdog_thread.start()
+            self._client_start_thread.join()
+            if not test_mode:
+                self._shutdown_event.wait()
 
         except KeyboardInterrupt:
             self.logger.warning("⚠️ Keyboard interrupt received, shutting down...")
@@ -1626,23 +1551,28 @@ class KiteTokenWatcher:
             self._kite_instruments = {}
             instruments = []
         
-        self.json_writer.start(kite_instruments=self._kite_instruments)
-        
         for token, inst in self._kite_instruments.items():
             if hasattr(inst, 'tradingsymbol'):
                 self._candle_store.register_instrument(int(token), inst.tradingsymbol)
-        time.sleep(JSON_PROCESS_SPIN_OFF_WAIT_TIME_SEC)
-
         try:
-            equities = kite.get_equities(column_names="instrument_token")
-            tokens = kite.get_instrument_tokens(equities=equities)
-            self.logger.debug(f"Got {len(tokens)} tokens from Turso DB")
-            # Register tokens from primary source
+            tokens = [int(instrument.instrument_token) for instrument in instruments]
+            self.logger.debug(f"Got {len(tokens)} current NSE EQ instruments from Kite")
             if tokens:
                 self._register_loaded_tokens(tokens)
         except Exception as db_error:
-            self.logger.warning(f"⚠️ Could not get equities from DB, using fallback: {db_error}")
+            self.logger.warning(f"⚠️ Could not use fetched instruments, using cached DB: {db_error}")
             tokens = []
+
+        if not tokens:
+            try:
+                equities = kite.get_equities(column_names="instrument_token")
+                tokens = kite.get_instrument_tokens(equities=equities)
+                self.logger.debug(f"Got {len(tokens)} cached NSE EQ tokens")
+                if tokens:
+                    self._register_loaded_tokens(tokens)
+            except Exception as db_error:
+                self.logger.warning(f"⚠️ Could not get cached NSE EQ instruments: {db_error}")
+                tokens = []
         
         if len(tokens) == 0:
             self.logger.warning("⚠️ No tokens from DB, applying fallback strategies...")
@@ -1659,42 +1589,37 @@ class KiteTokenWatcher:
                 try:
                     import pandas as pd
                     import requests
-                    self.logger.debug("Fetching NSE equity symbols from PKScreener GitHub...")
-                    equity_csv_url = "https://raw.githubusercontent.com/pkjmesra/PKScreener/main/results/Indices/EQUITY_L.csv"
-                    response = requests.get(equity_csv_url, timeout=30)
-                    if response.status_code == 200:
-                        from io import StringIO
-                        equity_df = pd.read_csv(StringIO(response.text))
-                        nse_symbols = equity_df['SYMBOL'].str.strip().tolist()
-                        self.logger.debug(f"Fetched {len(nse_symbols)} NSE symbols")
-                        
-                        kite_url = "https://api.kite.trade/instruments/NSE"
-                        kite_response = requests.get(kite_url, timeout=60)
-                        if kite_response.status_code == 200:
-                            kite_df = pd.read_csv(StringIO(kite_response.text))
-                            eq_df = kite_df[(kite_df['segment'] == 'NSE') & (kite_df['tradingsymbol'].isin(nse_symbols))]
-                            tokens = eq_df['instrument_token'].tolist()
-                            self.logger.debug(f"Mapped {len(tokens)} NSE symbols to tokens")
-                            for _, row in eq_df.iterrows():
-                                self._candle_store.register_instrument(int(row['instrument_token']), row.get('tradingsymbol', str(row['instrument_token'])))
-                            if tokens:
-                                self._register_loaded_tokens(tokens)
+                    from io import StringIO
+
+                    self.logger.debug("Fetching NSE instrument CSV as a final fallback...")
+                    kite_url = "https://api.kite.trade/instruments/NSE"
+                    kite_response = requests.get(
+                        kite_url, headers=kite.headers, timeout=60
+                    )
+                    kite_response.raise_for_status()
+                    kite_df = pd.read_csv(StringIO(kite_response.text))
+                    eq_df = kite_df[
+                        (kite_df['exchange'] == 'NSE')
+                        & (kite_df['segment'] == 'NSE')
+                        & (kite_df['instrument_type'] == 'EQ')
+                    ]
+                    tokens = eq_df['instrument_token'].astype(int).tolist()
+                    self.logger.debug(f"Mapped {len(tokens)} NSE EQ instruments")
+                    for _, row in eq_df.iterrows():
+                        token = int(row['instrument_token'])
+                        self._kite_instruments[token] = SimpleNamespace(
+                            tradingsymbol=row.get('tradingsymbol', str(token))
+                        )
+                        self._candle_store.register_instrument(
+                            token,
+                            row.get('tradingsymbol', str(token)),
+                        )
+                    if tokens:
+                        self._register_loaded_tokens(tokens)
                 except Exception as pkscreener_error:
-                    self.logger.warning(f"⚠️ PKScreener fallback failed: {pkscreener_error}")
+                    self.logger.warning(f"⚠️ NSE instrument CSV fallback failed: {pkscreener_error}")
             
-            # Fallback 2: Use only indices as last resort
-            if len(tokens) == 0:
-                tokens = list(set(NIFTY_50 + BSE_SENSEX + OTHER_INDICES))
-                self.logger.warning(f"⚠️ Using fallback indices only: {len(tokens)} instruments")
-                self._register_loaded_tokens(tokens)
-        
-        # Always include indices
-        tokens = list(set(NIFTY_50 + BSE_SENSEX + OTHER_INDICES + tokens))
-        
-        if len(tokens) <= len(NIFTY_50 + BSE_SENSEX + OTHER_INDICES):
-            self.logger.warning(f"⚠️ Only {len(tokens)} index tokens available. Ticks will be limited to indices only.")
-        
-        return tokens
+        return sorted(set(int(token) for token in tokens))
 
     def _get_database(self):
         """
@@ -1718,7 +1643,12 @@ class KiteTokenWatcher:
         return {
             "instrument_token": tick.instrument_token,
             "timestamp": ensure_ist_datetime(
-                datetime.fromtimestamp(tick.last_trade_timestamp) if tick.last_trade_timestamp else tick.exchange_timestamp
+                tick.exchange_timestamp
+                or (
+                    datetime.fromtimestamp(tick.last_trade_timestamp)
+                    if tick.last_trade_timestamp
+                    else None
+                )
             ).isoformat(),
             "last_price": tick.last_price or 0,
             "day_volume": tick.day_volume or 0,
@@ -1742,43 +1672,42 @@ class KiteTokenWatcher:
             
     def _process_ticks(self):
         """
-        Non‑blocking consumer with batching and thread‑pool offload.
-        
-        - Collects ticks until BATCH_SIZE or BATCH_INTERVAL is reached.
-        - Offloads the heavy processing (DB, JSON, candles) to a background thread pool.
-        - Monitors queue depth and signals health monitor if backlog becomes critical.
+        Process ticks in receive order so updates for an instrument cannot race.
         """
         from pkbrokers.kite.ticks import Tick
         from queue import Empty
 
-        while not self._shutdown_event.is_set():
+        while True:
             try:
                 try:
                     tick = self._watcher_queue.get(timeout=0.05)
                 except Empty:
-                    tick = None
+                    if self._shutdown_event.is_set():
+                        break
+                    continue
                 except (ValueError, EOFError, OSError):
                     # Queue closed while consumers still running — shutdown in progress
                     break
 
-                if tick and isinstance(tick, Tick):
-                    if self.client:
-                        self.client.last_consume_time = time.time()
-                    # Record tick for health monitor immediately
-                    if self.health_monitor:
-                        self.health_monitor.record_tick(
-                            tick.instrument_token,
-                            getattr(tick, 'websocket_index', None),
-                            getattr(tick, 'batch_index', None)
-                        )
-                    
-                    self._update_candle_store(tick)
-                    
-                    tick_dict = self._tick_to_dict(tick)
-                    self.json_writer.data_queue.put(tick_dict)
-                    if self._db_instance:
-                        self._db_queue.put(tick_dict)
+                try:
+                    if isinstance(tick, Tick):
+                        if self.health_monitor:
+                            self.health_monitor.record_tick(
+                                tick.instrument_token,
+                                getattr(tick, 'websocket_index', None),
+                                getattr(tick, 'batch_index', None)
+                            )
 
+                        self._update_candle_store(tick)
+                        tick_dict = self._tick_to_dict(tick)
+                        self.json_writer.add_tick(tick_dict)
+                        if self._db_instance:
+                            self._db_queue.put(tick_dict, timeout=1)
+                    else:
+                        self.logger.warning(
+                            f"Skipping invalid tick from WebSocket queue: {type(tick)}"
+                        )
+                finally:
                     self._watcher_queue.task_done()
 
                 # Optional: monitor queue depth for health
@@ -1786,15 +1715,19 @@ class KiteTokenWatcher:
                 if qsize > 20000 and self.health_monitor:
                     self.health_monitor.signal_queue_backlog(qsize)
 
-                # Small sleep to prevent CPU spinning
-                time.sleep(0.001)
-
             except KeyboardInterrupt:
                 self.logger.warning("⚠️ Keyboard interrupt received in processing thread")
                 break
             except Exception as e:
                 self.logger.error(f"🛑 🛑 🛑 🛑 Unexpected error in tick processing: {e}")
                 continue
+
+    def _start_client(self):
+        client = self.client
+        try:
+            client.start()
+        except Exception as e:
+            self.logger.error(f"WebSocket client exited with an error: {e}", exc_info=True)
         
 
 
@@ -1934,9 +1867,7 @@ class KiteTokenWatcher:
             if self._kite_instruments and token in self._kite_instruments:
                 symbol = getattr(self._kite_instruments[token], 'tradingsymbol', 'N/A')
             self._candle_store.register_instrument(int(token), symbol)
-            # Also update the health monitor's tracking to prevent early false alarms
             if hasattr(self, 'health_monitor') and self.health_monitor:
-                self.health_monitor.last_tick_time[int(token)] = time.time()
                 self.health_monitor.last_any_tick_time = time.time()
                 
     def get_candles(
@@ -2054,6 +1985,19 @@ class KiteTokenWatcher:
                 self.logger.warning("⚠️ WebSocket client stopped")
             except Exception as e:
                 self.logger.error(f"🛑 🛑 🛑 🛑 Error stopping client: {e}")
+
+        self._shutdown_event.set()
+        thread_timeout = THREAD_JOIN_TIMEOUT
+        if self._processing_thread and self._processing_thread.is_alive():
+            self._processing_thread.join(timeout=thread_timeout)
+            if self._processing_thread.is_alive():
+                self.logger.warning("⚠️ Processing thread did not terminate gracefully")
+
+        if self.json_writer:
+            self.json_writer.stop()
+
+        if self._tick_saver:
+            self._tick_saver.stop()
         
         # Save candle store data before shutdown
         try:
@@ -2134,33 +2078,7 @@ class KiteTokenWatcher:
         except Exception as e:
             self.logger.error(f"🛑 🛑 🛑 🛑 Error exporting pkl files: {e}")
 
-        # Signal shutdown to all components
-        self._shutdown_event.set()
-
-        # Stop JSON writer
-        if self.json_writer:
-            self.json_writer.stop()
-
-        # Stop tick saver
-        if self._tick_saver:
-            self._tick_saver.stop()
-
         # Wait for threads with reasonable timeouts
-        thread_timeout = THREAD_JOIN_TIMEOUT
-
-        if self._processing_thread and self._processing_thread.is_alive():
-            self._processing_thread.join(timeout=thread_timeout)
-            if self._processing_thread.is_alive():
-                self.logger.warning("⚠️ Processing thread did not terminate gracefully")
-        if self._processing_thread2 and self._processing_thread2.is_alive():
-            self._processing_thread2.join(timeout=thread_timeout)
-            if self._processing_thread2.is_alive():
-                self.logger.warning("⚠️ Processing thread2 did not terminate gracefully")
-        if self._processing_thread3 and self._processing_thread3.is_alive():
-            self._processing_thread3.join(timeout=thread_timeout)
-            if self._processing_thread3.is_alive():
-                self.logger.warning("⚠️ Processing thread3 did not terminate gracefully")
-
         if self._client_watchdog_thread and self._client_watchdog_thread.is_alive():
             self._client_watchdog_thread.join(timeout=thread_timeout)
             if self._client_watchdog_thread.is_alive():

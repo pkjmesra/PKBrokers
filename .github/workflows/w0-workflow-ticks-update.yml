@@ -22,11 +22,13 @@
 #     SOFTWARE.
 
 # """
-name: 0. 24x7 bot Ticks Runner
+name: 0. NSE EQ Market-hours Tick Capture
 on:
-  # schedule:
-  #   # Every 4 hours and 30 minutes as a backup/fallback
-  #   - cron: '30 */4 * * *'
+  schedule:
+    # 09:10 IST: warm up before the cash market opens.
+    - cron: '40 3 * * 1-5'
+    # 14:35 IST: take over before the first runner reaches its time limit.
+    - cron: '5 9 * * 1-5'
   workflow_dispatch:  # Allow manual triggering
     inputs:
       logLevel:
@@ -40,15 +42,18 @@ on:
         default: 'manual'
         type: string
 
-# Add permissions for repository dispatch
 permissions:
   contents: write
   actions: write
 
+concurrency:
+  group: pkbrokers-nse-eq-market-ticks
+  cancel-in-progress: true
+
 jobs:
   market-runner:
     runs-on: ubuntu-latest
-    timeout-minutes: 300 # Set a timeout to prevent hanging runs
+    timeout-minutes: 350
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
       PKDevTools_Default_Log_Level: ${{ github.event.inputs.logLevel || '30' }}
@@ -58,7 +63,7 @@ jobs:
     steps:
     - name: Log trigger source
       run: |
-        echo "🎯 Workflow triggered by: ${{ env.TRIGGERED_BY }}"
+        echo "🎯 Workflow triggered by: $TRIGGERED_BY"
         echo "🎯 Run ID: ${{ github.run_id }}"
         echo "🎯 Run number: ${{ github.run_number }}"
 
@@ -150,37 +155,74 @@ jobs:
         echo "Created .env.dev file with secrets"
         echo "Set PKDevTools_Default_Log_Level to ${{ env.PKDevTools_Default_Log_Level }}"
 
-    - name: Create session file
+    - name: Check NSE market window
+      id: market-hours
       run: |
-        echo ${{ env.TEL_SESSION_DATA }} | base64 -d > user_session.session
+        python3 - <<'PY'
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from PKDevTools.classes.PKDateUtilities import PKDateUtilities
+        import os
+
+        now = datetime.now(ZoneInfo("Asia/Kolkata"))
+        is_holiday, holiday_name = PKDateUtilities.isTodayHoliday()
+        active = (
+            not is_holiday
+            and now.weekday() < 5
+            and (
+                PKDateUtilities.ispreMarketTime()
+                or PKDateUtilities.isTradingTime()
+            )
+        )
+        print(f"NSE capture window: {active}; local time: {now:%Y-%m-%d %H:%M:%S %Z}")
+        if is_holiday:
+            print(f"Exchange holiday: {holiday_name}")
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            output.write(f"active={str(active).lower()}\n")
+        PY
+
+    - name: Create session file
+      if: steps.market-hours.outputs.active == 'true'
+      env:
+        TEL_SESSION_DATA: ${{ secrets.TEL_SESSION_DATA }}
+      run: |
+        printf '%s' "$TEL_SESSION_DATA" | base64 -d > user_session.session
         chmod 600 user_session.session
         cp .env.dev pkbrokers/kite/examples/.env.dev
         cd pkbrokers/kite/examples/
-        echo ${{ env.TEL_SESSION_DATA }} | base64 -d > user_session.session
+        printf '%s' "$TEL_SESSION_DATA" | base64 -d > user_session.session
         chmod 600 user_session.session
 
     - name: Run pkkite orchestrator from source
-      timeout-minutes: 290  # Slightly less than job timeout to allow cleanup
+      id: capture
+      if: steps.market-hours.outputs.active == 'true'
+      timeout-minutes: 335
       env:
-        PYTHONUNBUFFERED: 1  # Force unbuffered output
+        PYTHONUNBUFFERED: 1
         PKDevTools_Default_Log_Level: ${{ env.PKDevTools_Default_Log_Level }}
         PK_USE_ENHANCED_FRESHNESS: "true"
       run: |
-        # Run pkkite directly from the source module
-        echo "Running pkkite --orchestrate from PKBrokers source..."
-        pwd
-        cp .env.dev pkbrokers/kite/examples/.env.dev
+        set -euo pipefail
         cd pkbrokers/kite/examples/
-        python pkkite.py --orchestrate --verbose 2>&1 | while IFS= read -r line; do
-          # Print timestamp with each log line for better debugging
-          echo "[$(date '+%Y-%m-%d %H:%M:%S')] $line"
-        done
-        
-        EXIT_CODE=${PIPESTATUS[0]}
-        echo "pkkite exited with code $EXIT_CODE"
+        export PKBROKERS_TICKS_PATH="results/Data/ticks.json"
+
+        DURATION_MINUTES=$(python3 - <<'PY'
+        from math import ceil
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        now = datetime.now(ZoneInfo("Asia/Kolkata"))
+        close = now.replace(hour=15, minute=30, second=0, microsecond=0)
+        remaining = max(1, ceil((close - now).total_seconds() / 60))
+        print(min(330, remaining))
+        PY
+        )
+        echo "Starting pkkite for up to ${DURATION_MINUTES} market minutes"
+        timeout --preserve-status --signal=INT --kill-after=30s "${DURATION_MINUTES}m" \
+          python pkkite.py --orchestrate
 
     - name: Generate pkl files from ticks
-      if: always()
+      if: steps.capture.outcome == 'success'
       run: |
         echo "Generating pkl files using the reliable pkl generator script..."
         
@@ -201,13 +243,13 @@ jobs:
         cd ../../..
 
     - name: Get Archive Date String
-      if: always()
+      if: steps.capture.outcome == 'success'
       id: get_date
       run: |
         python .github/workflows/get_archive_date.py
 
     - name: Push validated files to PKScreener with size checks
-      if: always()
+      if: steps.capture.outcome == 'success'
       env:
         GH_TOKEN: ${{ secrets.CI_PAT }}
         ARCHIVE_DATE_STR: ${{ steps.get_date.outputs.date_str }}
@@ -343,8 +385,7 @@ jobs:
           "files_copied": $FILES_COPIED,
           "date_suffix": "$ARCHIVE_DATE_STR",
           "ticks_size_mb": $(($TICKS_SIZE/1024/1024)),
-          "files_validated": true,
-          "triggered_by": "${{ env.TRIGGERED_BY }}"
+          "files_validated": true
         }
         EOF
           # Copy metadata to actions-data-download as well
@@ -408,41 +449,4 @@ jobs:
       if: always()
       run: |
         echo "Cleaning up .env.dev file"
-        rm -f .env.dev
-
-    - name: Self-trigger for 24x7 continuity
-      # && !cancelled()
-      if: always()
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        echo "🔄 Self-triggering workflow for 24x7 continuity..."
-        
-        # Get current timestamp
-        CURRENT_TIME=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
-        echo "Current time: $CURRENT_TIME"
-        
-        # Calculate when the next run should start (5 minutes before this job would have ended)
-        # This ensures seamless coverage
-        NEXT_RUN_DELAY=5  # minutes
-        
-        # Trigger the workflow using repository dispatch
-        curl -L \
-          -X POST \
-          -H "Accept: application/vnd.github+json" \
-          -H "Authorization: Bearer $GH_TOKEN" \
-          -H "X-GitHub-Api-Version: 2022-11-28" \
-          https://api.github.com/repos/${{ github.repository }}/actions/workflows/w0-workflow-ticks-update.yml/dispatches \
-          -d "{\"ref\":\"main\",\"inputs\":{\"logLevel\":\"${{ env.PKDevTools_Default_Log_Level }}\",\"triggered_by\":\"self_trigger_after_${{ github.run_id }}\"}}"
-        
-        echo "✅ Self-trigger initiated successfully"
-        echo "⏱️  Next run should start within 1-2 minutes"
-
-    - name: Delete history of workflow runs
-      shell: bash
-      if: always()
-      run: |
-        gh run list --status completed --limit 100 --json databaseId -q '.[].databaseId' | xargs -IID gh api "repos/$(gh repo view --json nameWithOwner -q .nameWithOwner)/actions/runs/ID" -X DELETE
-        gh run list --status cancelled --limit 100 --json databaseId -q '.[].databaseId' | xargs -IID gh api "repos/$(gh repo view --json nameWithOwner -q .nameWithOwner)/actions/runs/ID" -X DELETE
-      env:
-        GH_TOKEN : ${{secrets.GITHUB_TOKEN}}
+        rm -f .env.dev user_session.session pkbrokers/kite/examples/user_session.session

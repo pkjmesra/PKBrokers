@@ -65,6 +65,7 @@ Example:
 import json
 import os
 import pickle
+import tempfile
 import threading
 import time
 from collections import defaultdict, deque
@@ -181,7 +182,16 @@ class Candle:
         if tick_time is not None:
             self.last_tick_time = max(self.last_tick_time, tick_time)
     
-    def update_with_tick_daily(self, price: float, day_volume: int = 0, oi: int = 0, tick_time: int = None):
+    def update_with_tick_daily(
+        self,
+        price: float,
+        day_volume: int = 0,
+        oi: int = 0,
+        tick_time: int = None,
+        open_price: float = None,
+        high_price: float = None,
+        low_price: float = None,
+    ):
         """
         Update candle with a new tick (cumulative volume mode for daily candles).
         
@@ -195,16 +205,18 @@ class Candle:
             tick_time: Timestamp of this tick (Unix timestamp)
         """
         if self.tick_count == 0:
-            self.open = price
-            self.high = price
-            self.low = price
+            self.open = open_price if open_price and open_price > 0 else price
+            self.high = high_price if high_price and high_price > 0 else price
+            self.low = low_price if low_price and low_price > 0 else price
         else:
-            self.high = max(self.high, price)
-            self.low = min(self.low, price)
-        
+            if open_price and open_price > 0:
+                self.open = open_price
+            self.high = max(self.high, high_price or 0, price)
+            self.low = min(self.low, low_price or price, price)
+
         self.close = price
-        self.volume = day_volume  # Overwrite with cumulative day volume
-        self.oi = oi  # OI is typically the latest value
+        self.volume = max(self.volume, day_volume)  # Zerodha reports cumulative day volume.
+        self.oi = oi
         self.tick_count += 1
         if tick_time is not None and tick_time > self.last_tick_time:
             self.last_tick_time = tick_time  # Update last tick time
@@ -453,6 +465,22 @@ class InMemoryCandleStore:
             inst_lock = self.instrument_locks.setdefault(instrument_token, threading.Lock())
             with inst_lock:
                 instrument = self._get_or_create_instrument(instrument_token, trading_symbol)
+                day_start = self._get_candle_start_time(timestamp_float, 'day')
+                current_day = instrument.current_candle.get('day')
+                if current_day and (
+                    day_start < current_day.timestamp
+                    or (
+                        day_start == current_day.timestamp
+                        and timestamp_float < current_day.last_tick_time
+                    )
+                ):
+                    return False
+
+                had_ticks_today = bool(
+                    current_day
+                    and current_day.timestamp == day_start
+                    and current_day.tick_count > 0
+                )
                 instrument.last_update = datetime.fromtimestamp(timestamp_float, tz=KOLKATA_TZ).isoformat()
                 
                 # Calculate INCREMENTAL volume from cumulative day_volume
@@ -470,13 +498,30 @@ class InMemoryCandleStore:
                 # Update candles for all intervals using timestamp_float
                 for interval in MIN_SUPPORTED_INTERVALS:
                     if interval in ('day', '1d'):
-                        self._update_candle(instrument, interval, timestamp_float, price, day_volume, oi, is_daily=True)
+                        self._update_candle(
+                            instrument,
+                            interval,
+                            timestamp_float,
+                            price,
+                            day_volume,
+                            oi,
+                            is_daily=True,
+                            open_price=tick_data.get('open_price'),
+                            high_price=tick_data.get('high_price'),
+                            low_price=tick_data.get('low_price'),
+                        )
                     else:
                         self._update_candle(instrument, interval, timestamp_float, price, incremental_volume, oi, is_daily=False)
                 
-                self.stats = self.get_stats()
-                self.stats['ticks_processed'] += 1
+                self.stats['ticks_processed'] = self.stats.get('ticks_processed', 0) + 1
                 self.stats['last_tick_time'] = timestamp_float
+                self.stats['instrument_count'] = len(self.instruments)
+                self.stats['instruments_with_ticks'] = self.stats.get(
+                    'instruments_with_ticks', 0
+                ) + (0 if had_ticks_today else 1)
+                self.stats['uptime_seconds'] = time.time() - self.stats.get(
+                    'start_time', time.time()
+                )
                 
                 # Debug logging
                 if self.stats['ticks_processed'] % 1000 == 0:
@@ -527,6 +572,9 @@ class InMemoryCandleStore:
         volume: int,
         oi: int,
         is_daily: bool = False,
+        open_price: float = None,
+        high_price: float = None,
+        low_price: float = None,
     ):
         """
         Update or create candle for a specific interval.
@@ -561,7 +609,15 @@ class InMemoryCandleStore:
         # Update current candle with tick - PASS THE TIMESTAMP
         if is_daily:
             # For daily candles, volume is cumulative - overwrite
-            current.update_with_tick_daily(price, volume, oi, tick_time=timestamp)
+            current.update_with_tick_daily(
+                price,
+                volume,
+                oi,
+                tick_time=timestamp,
+                open_price=open_price,
+                high_price=high_price,
+                low_price=low_price,
+            )
         else:
             # For intraday candles, volume is incremental - add
             current.update_with_tick(price, volume, oi, tick_time=timestamp)
@@ -864,8 +920,26 @@ class InMemoryCandleStore:
             )
         
         try:
-            with open(file_path, 'w') as f:
-                json.dump(data, f, indent=2)
+            directory = os.path.dirname(os.path.abspath(file_path))
+            os.makedirs(directory, exist_ok=True)
+            temporary_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode='w',
+                    encoding='utf-8',
+                    dir=directory,
+                    prefix=f".{os.path.basename(file_path)}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as f:
+                    temporary_path = f.name
+                    json.dump(data, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(temporary_path, file_path)
+            finally:
+                if temporary_path and os.path.exists(temporary_path):
+                    os.unlink(temporary_path)
             
             if data:
                 self.logger.debug(f"Saved ticks.json with {len(data)} instruments")

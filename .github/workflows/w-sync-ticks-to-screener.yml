@@ -30,35 +30,17 @@ jobs:
         run: |
           pip install requests pytz python-telegram-bot==13.15
       
-      - name: Fetch ticks from pktickbot via Telegram
-        env:
-          TBTOKEN: ${{ secrets.TBTOKEN }}
-          BBTOKEN: ${{ secrets.BBTOKEN }}
-          chat_idADMIN: ${{ secrets.chat_idADMIN }}
+      - name: Fetch and validate latest published ticks
         run: |
           mkdir -p results/Data
           
           python3 << 'PYTHON_SCRIPT'
           import os
           import json
-          import time
-          import zipfile
-          import tempfile
           import requests
-          from datetime import datetime
+          from datetime import datetime, timedelta, timezone
           
-          TBTOKEN = os.environ.get('TBTOKEN', '')
-          BBTOKEN = os.environ.get('BBTOKEN', '')
-          ADMIN_CHAT = os.environ.get('chat_idADMIN', '')
-          
-          # Use bridge bot to send command to tickbot
-          bot_token = BBTOKEN if BBTOKEN else TBTOKEN
-          
-          if not bot_token:
-              print("No bot token available, skipping Telegram fetch")
-              exit(0)
-          
-          print(f"Attempting to fetch ticks from pktickbot...")
+          print("Attempting to fetch fresh ticks from published data sources...")
           
           # Method 1: Try to download from GitHub raw (existing data)
           urls = [
@@ -72,15 +54,48 @@ jobs:
                   response = requests.get(url, timeout=30)
                   if response.status_code == 200:
                       data = response.json()
+                      if not isinstance(data, dict) or len(data) < 10:
+                          print("Ignoring invalid or incomplete ticks data")
+                          continue
+                      timestamps = []
+                      for row in data.values():
+                          if not isinstance(row, dict):
+                              continue
+                          updated = row.get("last_updated")
+                          if not updated:
+                              continue
+                          try:
+                              timestamp = datetime.fromisoformat(
+                                  updated.replace("Z", "+00:00")
+                              )
+                          except (AttributeError, TypeError, ValueError):
+                              continue
+                          if timestamp.tzinfo is None:
+                              timestamp = timestamp.replace(tzinfo=timezone.utc)
+                          timestamps.append(timestamp.astimezone(timezone.utc))
+                      if not timestamps:
+                          print("Ignoring ticks data without per-instrument timestamps")
+                          continue
+                      newest_tick = max(timestamps)
+                      now = datetime.now(timezone.utc)
+                      if newest_tick > now + timedelta(minutes=2):
+                          print(f"Ignoring ticks data with future timestamp: {newest_tick}")
+                          continue
+                      if now - newest_tick > timedelta(minutes=10):
+                          print(f"Ignoring stale ticks data; newest tick is {newest_tick}")
+                          continue
                       if data and len(data) > 10:
                           with open('results/Data/ticks.json', 'w') as f:
                               json.dump(data, f)
-                          print(f"SUCCESS: Fetched {len(data)} instruments from {url}")
+                          print(
+                              f"SUCCESS: Fetched {len(data)} instruments from {url}; "
+                              f"newest tick: {newest_tick.isoformat()}"
+                          )
                           exit(0)
               except Exception as e:
                   print(f"Failed: {e}")
           
-          print("Could not fetch ticks from any source")
+          raise SystemExit("Could not fetch fresh ticks from any source")
           PYTHON_SCRIPT
       
       - name: Push ticks to PKScreener
@@ -114,7 +129,7 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "actions@github.com"
             # Use -f to force add files that may be in .gitignore
-            git add -f results/Data/ 2>/dev/null || true
+            git add -f results/Data/
             
             if git diff --staged --quiet; then
               echo "No changes to sync"
@@ -122,16 +137,22 @@ jobs:
               git commit -m "Sync ticks from PKBrokers $(date -u +%Y-%m-%dT%H:%M:%SZ)"
               
               # Retry logic for push
+              PUSHED=false
               for i in 1 2 3; do
                 if git push origin actions-data-download; then
                   echo "Ticks synced successfully"
+                  PUSHED=true
                   break
                 else
                   echo "Push failed, attempt $i, pulling and retrying..."
-                  git pull --rebase origin actions-data-download || true
+                  git pull --rebase origin actions-data-download
                   sleep 2
                 fi
               done
+              if [ "$PUSHED" != true ]; then
+                echo "Failed to sync ticks after three attempts"
+                exit 1
+              fi
             fi
           else
             echo "No ticks.json to sync"

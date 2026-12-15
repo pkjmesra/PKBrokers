@@ -363,13 +363,13 @@ class ZerodhaWebSocketParser:
                     data["exchange_timestamp"] = PKDateUtilities.currentDateTimestamp()
                 offset += 4
 
-            # Parse market depth if available (64-164 bytes)
-            if len(packet) >= 65: # 64 - 184 bytes reserved for depth but we can have partial depth data
+            # Each depth entry occupies 12 bytes, including 2 bytes of padding.
+            if len(packet) >= 76:
                 depth = {"bid": [], "ask": []}
 
                 # Parse bids (5 entries)
                 for _ in range(5):
-                    if len(packet) >= offset + 10:
+                    if len(packet) >= offset + 12:
                         quantity, price, orders = struct.unpack_from(
                             ">iih", packet, offset
                         )
@@ -378,11 +378,11 @@ class ZerodhaWebSocketParser:
                                 quantity=quantity, price=price / 100, orders=orders
                             )
                         )
-                        offset += 10
+                        offset += 12
 
                 # Parse asks (5 entries)
                 for _ in range(5):
-                    if len(packet) >= offset + 10:
+                    if len(packet) >= offset + 12:
                         quantity, price, orders = struct.unpack_from(
                             ">iih", packet, offset
                         )
@@ -391,7 +391,7 @@ class ZerodhaWebSocketParser:
                                 quantity=quantity, price=price / 100, orders=orders
                             )
                         )
-                        offset += 10
+                        offset += 12
 
                 data["depth"] = depth
 

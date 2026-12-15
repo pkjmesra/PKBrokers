@@ -380,7 +380,6 @@ class LocalCandleDatabase:
                             daily_candle.get('close', 0),
                             daily_candle.get('volume', 0),
                             timestamp_str,  # Use the actual tick time as updated_at
-                            now
                         ))
                     
                     # Get 1-minute candles
@@ -419,8 +418,8 @@ class LocalCandleDatabase:
                 cursor = conn.cursor()
                 cursor.executemany('''
                     INSERT OR REPLACE INTO daily_candles 
-                    (symbol, date, open, high, low, close, volume, updated_at, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (symbol, date, open, high, low, close, volume, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ''', daily_records)
                 conn.commit()
                 self.logger.info(f"Updated {len(daily_records)} daily candle records from ticks")

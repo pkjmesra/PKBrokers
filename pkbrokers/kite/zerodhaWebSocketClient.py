@@ -33,16 +33,12 @@ import queue
 import sys
 import threading
 import time
-from datetime import datetime
 from urllib.parse import quote
 from typing import List
 
-import pytz
 import websockets
-from kiteconnect.ticker import KiteTicker
-from PKDevTools.classes import Archiver, log
+from PKDevTools.classes import log
 from PKDevTools.classes.log import default_logger
-from PKDevTools.classes.PKDateUtilities import PKDateUtilities
 from PKDevTools.classes.Environment import PKEnvironment
 
 from pkbrokers.kite.ticks import Tick
@@ -61,8 +57,6 @@ except ImportError:
     print("Contact developer! Your platform does not support multiprocessing!")
 
 
-DEFAULT_PATH = Archiver.get_user_data_dir()
-
 PING_INTERVAL = 15
 PING_TIMEOUT = 5
  # With high tick frequency (e.g., 2000+ instruments, each tick 
@@ -70,60 +64,39 @@ PING_TIMEOUT = 5
  # Large queues increase latency and memory pressure. They mask 
  # backpressure instead of solving the root cause. So, let's
  # keep it to 10k
-OPTIMAL_MAX_QUEUE_SIZE = 32767 if sys.platform.startswith("darwin") else 100000
-RECOVERY_COOLDOWN_SECONDS = 120
 HTTP_400_429_WAIT_TIME = 120
 STALE_THRESHOLD_SECONDS = 300
 FULL_RESTART_STALE_THRESHOLD = 600
-DROP_MONITOR_INTERVAL = 30          # seconds between checking drops
-MAX_DROPS_PER_MINUTE = 50           # threshold for recovery
 NETWORK_WAIT_TIME = 5
 GENERAL_WAIT_TIME = 1
-DB_BATCH_SIZE = 5000
-BATCH_READ_SIZE = 500               # read up to 500 ticks per iteration
 OPTIMAL_TOKEN_BATCH_SIZE = 3000     # Zerodha allows max 3000 instruments in one batch: https://kite.trade/docs/connect/v3/websocket/
-NIFTY_50 = [256265]
-BSE_SENSEX = [265]
-OTHER_INDICES = [
-    264969,
-    263433,
-    260105,
-    257545,
-    261641,
-    262921,
-    257801,
-    261897,
-    261385,
-    259849,
-    263945,
-    263689,
-    262409,
-    261129,
-    263177,
-    260873,
-    256777,
-    266249,
-    289545,
-    274185,
-    274441,
-    275977,
-    278793,
-    279305,
-    291593,
-    289801,
-    281353,
-    281865,
-]
 
 # At module level in zerodhaWebSocketClient.py
-def _global_token_refresh_callback():
-    """Global callback function that can be pickled"""
+def _global_token_refresh_callback(refresh_lock, shared_token, current_token):
+    """Refresh once across workers and share the new token with sibling processes."""
     try:
-        from pkbrokers.kite.examples.externals import kite_auth
         from PKDevTools.classes.Environment import PKEnvironment
-        kite_auth()
-        return PKEnvironment().KTOKEN
+
+        with refresh_lock:
+            shared = shared_token.value.decode("utf-8")
+            if shared and shared != current_token:
+                return shared
+
+            from pkbrokers.kite.examples.externals import kite_auth
+
+            kite_auth()
+            new_token = PKEnvironment().KTOKEN
+            if not new_token or len(new_token) <= 20:
+                return None
+            encoded = new_token.encode("utf-8")
+            if len(encoded) >= len(shared_token):
+                raise ValueError("Refreshed Kite token exceeds shared token buffer")
+            shared_token.value = encoded
+            return new_token
     except Exception as e:
+        from PKDevTools.classes.log import default_logger
+
+        default_logger().error(f"Token refresh failed: {e}")
         return None
 
 class WebSocketProcess:
@@ -133,7 +106,8 @@ class WebSocketProcess:
 
     def __init__(self, enctoken, user_id, api_key, token_batch, websocket_index,
                  data_queue, stop_event, log_level=None, watcher_queue=None, 
-                 token_refresh_callback=None, drop_counter=None, ws_stop_event=None):
+                 token_refresh_callback=None, ws_stop_event=None,
+                 token_refresh_lock=None, shared_token=None):
         self.enctoken = enctoken
         self.token_refresh_callback = token_refresh_callback
         self.user_id = user_id
@@ -149,7 +123,8 @@ class WebSocketProcess:
         self.websocket = None
         self.encToken_invalidated = False
         self.ws_stop_event = ws_stop_event
-        self.drop_counter = drop_counter
+        self.token_refresh_lock = token_refresh_lock
+        self.shared_token = shared_token
         self._shutdown_requested = False
         self.multiprocessingForWindows()
 
@@ -241,37 +216,6 @@ class WebSocketProcess:
         if self._is_stop_requested():
             return
 
-        if self.websocket_index == 0:
-            # Subscribe to indices first
-            self.logger.debug(
-                f"Websocket_index:{self.websocket_index}: Subscribing for indices"
-            )
-
-            # Subscribe to Nifty 50 index
-            self.logger.debug(
-                f"Websocket_index:{self.websocket_index}: Sending NIFTY_50 subscribe and mode messages"
-            )
-            await websocket.send(json.dumps({"a": "subscribe", "v": NIFTY_50}))
-            await websocket.send(
-                json.dumps({"a": "mode", "v": [KiteTicker.MODE_FULL, NIFTY_50]})
-            )
-
-            # Subscribe to BSE Sensex
-            self.logger.debug(
-                f"Websocket_index:{self.websocket_index}: Sending BSE_SENSEX subscribe and mode messages"
-            )
-            await websocket.send(json.dumps({"a": "subscribe", "v": BSE_SENSEX}))
-            await websocket.send(json.dumps({"a": "mode", "v": ["full", BSE_SENSEX]}))
-
-            if subscribe_all_indices:
-                self.logger.debug(
-                    f"Websocket_index:{self.websocket_index}: Sending OTHER_INDICES subscribe and mode messages"
-                )
-                await websocket.send(json.dumps({"a": "subscribe", "v": OTHER_INDICES}))
-                await websocket.send(
-                    json.dumps({"a": "mode", "v": ["full", OTHER_INDICES]})
-                )
-
         # Subscribe to the token batch for this process
         if self.token_batch:
             subscribe_msg = {"a": "subscribe", "v": self.token_batch}
@@ -286,6 +230,29 @@ class WebSocketProcess:
             )
             await websocket.send(json.dumps(mode_msg))
             await asyncio.sleep(GENERAL_WAIT_TIME)
+
+    async def _enqueue_tick(self, tick):
+        """Preserve received ticks by waiting for queue capacity instead of dropping."""
+        if self.watcher_queue is None:
+            return False
+
+        loop = asyncio.get_running_loop()
+        while not self._is_stop_requested():
+            try:
+                await loop.run_in_executor(
+                    None, self.watcher_queue.put, tick, True, 1
+                )
+                return True
+            except queue.Full:
+                if (
+                    not hasattr(self, "_last_queue_full_log")
+                    or time.time() - self._last_queue_full_log > 600
+                ):
+                    self.logger.warning(
+                        "Watcher queue is full; applying backpressure until capacity is available"
+                    )
+                    self._last_queue_full_log = time.time()
+        return False
 
     async def _connect_websocket(self):
         """Establish and maintain WebSocket connection for this process."""
@@ -361,23 +328,7 @@ class WebSocketProcess:
                                     last_tick_log = time.time()
 
                                 for tick in ticks:
-                                    if self.watcher_queue is not None:
-                                        max_retries = 3
-                                        for attempt in range(max_retries):
-                                            try:
-                                                self.watcher_queue.put(tick, timeout=1)
-                                                break
-                                            except Exception as e:
-                                                if attempt == max_retries - 1:
-                                                    if not hasattr(self, '_last_queue_full_log') or time.time() - self._last_queue_full_log > 600:
-                                                        self.logger.warning(f"⚠️ Watcher queue full, dropping tick after {max_retries} attempts. {e}")
-                                                        self._last_queue_full_log = time.time()
-                                                    # Optionally increment a shared counter
-                                                    if self.drop_counter is not None:
-                                                        with self.drop_counter.get_lock():
-                                                            self.drop_counter.value += 1
-                                                else:
-                                                    await asyncio.sleep(0.05 * (2 ** attempt))
+                                    await self._enqueue_tick(tick)
 
                             elif isinstance(message, str):
                                 try:
@@ -437,7 +388,11 @@ class WebSocketProcess:
                     # Try callback first (if available)
                     if self.token_refresh_callback:
                         try:
-                            new_token = self.token_refresh_callback()
+                            new_token = self.token_refresh_callback(
+                                self.token_refresh_lock,
+                                self.shared_token,
+                                self.enctoken,
+                            )
                             if new_token and len(new_token) > 0:
                                 self.enctoken = new_token
                                 self.logger.info("Token refreshed via callback")
@@ -446,18 +401,7 @@ class WebSocketProcess:
                         except Exception as callback_err:
                             self.logger.error(f"🛑 🛑 🛑 🛑 Token refresh callback failed: {callback_err}")
                     
-                    # Fallback to direct auth if callback fails or not available
-                    try:
-                        from pkbrokers.kite.examples.externals import kite_auth
-                        from PKDevTools.classes.Environment import PKEnvironment
-                        kite_auth()
-                        self.enctoken = PKEnvironment().KTOKEN
-                        if self.enctoken and len(self.enctoken) > 0:
-                            self.logger.info("Token refreshed via direct auth")
-                            self.encToken_invalidated = False
-                            continue
-                    except Exception as auth_err:
-                        self.logger.error(f"🛑 🛑 🛑 🛑 Direct auth failed: {auth_err}")
+                    self.encToken_invalidated = False
                 await asyncio.sleep(NETWORK_WAIT_TIME)
 
     def setupLogger(self):
@@ -544,7 +488,8 @@ def websocket_process_worker(args):
         stop_event,
         log_level,
         token_refresh_callback,
-        drop_counter,
+        token_refresh_lock,
+        shared_token,
         ws_stop_event,
     ) = args
 
@@ -559,8 +504,9 @@ def websocket_process_worker(args):
         stop_event=stop_event,
         log_level=log_level,
         token_refresh_callback=token_refresh_callback,
-        drop_counter = drop_counter,
         ws_stop_event=ws_stop_event,
+        token_refresh_lock=token_refresh_lock,
+        shared_token=shared_token,
     )
     try:
         process.run()
@@ -578,7 +524,7 @@ def websocket_process_worker(args):
 class ZerodhaWebSocketClient:
     """WebSocket client for Zerodha's trading API with multiprocessing support."""
 
-    def __init__(self, enctoken, user_id, api_key="kitefront", token_batches=[], 
+    def __init__(self, enctoken, user_id, api_key="kitefront", token_batches=None,
                  watcher_queue=None, db_conn=None, ws_stop_event=None):
         self.watcher_queue = watcher_queue
         self.watcher_queue = watcher_queue
@@ -596,9 +542,22 @@ class ZerodhaWebSocketClient:
         # self.manager = self.mp_context.Manager()
 
         self.stop_event = self.mp_context.Event()
+        self.token_refresh_lock = self.mp_context.Lock()
+        self.shared_token = self.mp_context.Array("c", 8192)
 
         self.db_conn = db_conn
-        self.token_batches = token_batches
+        tokens = list(dict.fromkeys(
+            int(token) for batch in (token_batches or []) for token in batch
+        ))
+        self.token_batches = [
+            tokens[i : i + OPTIMAL_TOKEN_BATCH_SIZE]
+            for i in range(0, len(tokens), OPTIMAL_TOKEN_BATCH_SIZE)
+        ]
+        if len(self.token_batches) > 3:
+            raise ValueError(
+                "NSE EQ subscription exceeds Kite's three-connection limit "
+                f"({len(tokens)} instruments)."
+            )
         self.ws_processes = []
         self._stop_requested = False
         self.token_refresh_callback = _global_token_refresh_callback
@@ -606,7 +565,6 @@ class ZerodhaWebSocketClient:
         # Track last tick time for each batch
         self.batch_last_tick_time = {}  # batch_index -> last tick timestamp
         self.batch_lock = threading.Lock()  # Thread-safe updates
-        self.drop_counter = self.mp_context.Value('i', 0)   # shared integer, initial 0
 
     def _refresh_token(self):
         """Callback function to refresh token - runs in parent context"""
@@ -614,19 +572,24 @@ class ZerodhaWebSocketClient:
             from pkbrokers.kite.examples.externals import kite_auth
             from PKDevTools.classes.Environment import PKEnvironment
             
-            # Refresh token
-            kite_auth()
-            new_token = PKEnvironment().KTOKEN
-            
-            if new_token and len(new_token) > 0:
-                # Update all child processes' tokens
-                self.enctoken = new_token
-                
-                # Also update environment for future processes
-                import os
-                os.environ["KTOKEN"] = new_token
-                
-                return new_token
+            with self.token_refresh_lock:
+                shared = self.shared_token.value.decode("utf-8")
+                if shared and shared != self.enctoken:
+                    self.enctoken = shared
+                    os.environ["KTOKEN"] = shared
+                    return shared
+
+                kite_auth()
+                new_token = PKEnvironment().KTOKEN
+
+                if new_token and len(new_token) > 20:
+                    encoded = new_token.encode("utf-8")
+                    if len(encoded) >= len(self.shared_token):
+                        raise ValueError("Refreshed Kite token exceeds shared token buffer")
+                    self.shared_token.value = encoded
+                    self.enctoken = new_token
+                    os.environ["KTOKEN"] = new_token
+                    return new_token
         except Exception as e:
             self.logger.error(f"🛑 🛑 🛑 🛑 Token refresh failed: {e}")
         
@@ -655,7 +618,9 @@ class ZerodhaWebSocketClient:
         if equities_count == 0:
             kite.sync_instruments(force_fetch=True)
         equities = kite.get_equities(column_names="instrument_token")
-        tokens = kite.get_instrument_tokens(equities=equities)
+        tokens = list(kite.get_instrument_tokens(equities=equities))
+        if not tokens:
+            raise RuntimeError("Instrument database contains no NSE EQ instruments")
         self.token_batches = [
             tokens[i : i + OPTIMAL_TOKEN_BATCH_SIZE]
             for i in range(0, len(tokens), OPTIMAL_TOKEN_BATCH_SIZE)
@@ -706,21 +671,21 @@ class ZerodhaWebSocketClient:
 
 
     def _restart_all_processes(self, process_args):
-        self.logger.warning("🛑 Full restart – recreating shared drop counter")
+        self.logger.warning("🛑 Full restart of all WebSocket processes")
         # Stop old processes
         for i, p in enumerate(self.ws_processes):
             if p and p.is_alive():
                 p.terminate()
                 p.join(timeout=5)
-        # Create a new drop counter
-        self.drop_counter = self.mp_context.Value('i', 0)
-        # Refresh token
-        self._refresh_token()
-        # Rebuild process_args with new drop_counter
+        # Refresh token once in the parent before restarting all workers.
+        refreshed_token = self._refresh_token()
+        if refreshed_token:
+            self.enctoken = refreshed_token
+        # Rebuild process arguments with the refreshed token.
         new_process_args = []
         for base in process_args:
             base_list = list(base)
-            base_list[9] = self.drop_counter
+            base_list[0] = self.enctoken
             new_process_args.append(tuple(base_list))
         # Restart all processes
         for i, base_args in enumerate(new_process_args):
@@ -735,8 +700,6 @@ class ZerodhaWebSocketClient:
     def _monitor_processes(self, process_args):
         """Monitor and restart failed processes."""
         try:
-            last_drop_check = time.time()
-            last_drop_count = 0
             while not self.stop_event.is_set():
                 # --- Check external stop event safely ---
                 try:
@@ -759,11 +722,8 @@ class ZerodhaWebSocketClient:
                             count = getattr(self, '_restart_counter', {}).get(f'{i}_count', 0) + 1
                             if count > 3:
                                 self.logger.error(f"Process {i} restarting too often – triggering full restart")
-                                self._restart_all_processes(process_args)
-                                # Reset local monitoring variables
-                                last_drop_check = time.time()
-                                last_drop_count = self.drop_counter.value
-                                return   # exit monitor; restart_all will restart everything
+                                process_args = self._restart_all_processes(process_args)
+                                continue
                             self._restart_counter[f'{i}_count'] = count
                         else:
                             self._restart_counter[f'{i}_count'] = 1
@@ -785,8 +745,12 @@ class ZerodhaWebSocketClient:
                     # Skip stale checks during initial grace period
                     time.sleep(NETWORK_WAIT_TIME)
                     continue
-                # --- Check stale batches and restart ---
+                # A quiet instrument is normal; monitor batch-level tick activity only
+                # during market hours and restart a connection only after a long outage.
+                market_is_open = self._is_market_open()
                 for i, batch_tokens in enumerate(self.token_batches):
+                    if not market_is_open:
+                        break
                     last_tick = self.batch_last_tick_time.get(i, 0)
                     stale_duration = current_time - last_tick
                     if stale_duration > STALE_THRESHOLD_SECONDS:
@@ -806,10 +770,7 @@ class ZerodhaWebSocketClient:
                                     f"🛑 Batch {i} has been stale for {total_stale:.0f}s "
                                     f"(>{FULL_RESTART_STALE_THRESHOLD}s) → triggering full restart"
                                 )
-                                self._restart_all_processes(process_args)
-                                # Reset local drop monitoring variables to avoid false trigger
-                                last_drop_check = time.time()
-                                last_drop_count = self.drop_counter.value
+                                process_args = self._restart_all_processes(process_args)
                                 continue  # skip remaining checks this iteration
 
                         # Restart individual process
@@ -830,52 +791,6 @@ class ZerodhaWebSocketClient:
                         # Batch is healthy, clear stale start marker if any
                         if hasattr(self, '_batch_stale_start') and i in self._batch_stale_start:
                             del self._batch_stale_start[i]
-                # --- Full restart if all batches dead (optional) ---
-                # Every RECOVERY_COOLDOWN_SECONDS seconds, check total ticks across all processes
-                if int(time.time()) % RECOVERY_COOLDOWN_SECONDS == 0:
-                    active_batches = sum(1 for t in self.batch_last_tick_time.values()
-                                        if time.time() - t < STALE_THRESHOLD_SECONDS)
-                    if active_batches == 0 and not self._stop_requested:
-                        self.logger.error("🛑 All batches dead – forcing full restart")
-                        self._restart_all_processes(process_args)
-                        # reset local timers and continue
-                        last_drop_check = time.time()
-                        last_drop_count = self.drop_counter.value
-                        continue
-                
-
-
-                # Monitor drop counter
-                if time.time() - last_drop_check >= DROP_MONITOR_INTERVAL:
-                    current_drops = self.drop_counter.value
-                    drops_since_last = current_drops - last_drop_count
-                    minutes = DROP_MONITOR_INTERVAL / 60.0
-                    drops_per_minute = drops_since_last / minutes if minutes > 0 else 0
-
-                    if drops_per_minute > MAX_DROPS_PER_MINUTE:
-                        self.logger.error(
-                            f"🚨 Excessive tick drops detected: {drops_since_last} drops in {DROP_MONITOR_INTERVAL}s "
-                            f"({drops_per_minute:.1f}/min). Triggering full restart."
-                        )
-                        self._restart_all_processes(process_args)
-                        # Reset local monitoring variables
-                        last_drop_check = time.time()
-                        last_drop_count = self.drop_counter.value
-                        continue
-
-                    # Reset for next interval
-                    last_drop_count = current_drops
-                    last_drop_check = time.time()
-
-                # If the thread is alive but stuck (e.g., deadlock on a lock), no recovery occurs.
-                # Add a watchdog that checks the last time a tick was successfully retrieved from data_queue
-                if self.last_consume_time and (time.time() - self.last_consume_time) > STALE_THRESHOLD_SECONDS:
-                    self.logger.error("🛑 No ticks received for a long time – triggering restart")
-                    self._restart_all_processes(process_args)
-                    last_drop_check = time.time()
-                    last_drop_count = self.drop_counter.value
-                    continue
-                
                 time.sleep(NETWORK_WAIT_TIME)
 
         except Exception as e:
@@ -901,6 +816,20 @@ class ZerodhaWebSocketClient:
         """Update the last tick time for a specific batch."""
         with self.batch_lock:
             self.batch_last_tick_time[batch_index] = time.time()
+
+    @staticmethod
+    def _is_market_open():
+        try:
+            from PKDevTools.classes.PKDateUtilities import PKDateUtilities
+
+            is_holiday, _ = PKDateUtilities.isTodayHoliday()
+            return (
+                not is_holiday
+                and PKDateUtilities.currentDateTime().weekday() < 5
+                and PKDateUtilities.isTradingTime()
+            )
+        except Exception:
+            return False
     
     def start(self):
         """Start WebSocket client with multiprocessing."""
@@ -921,12 +850,23 @@ class ZerodhaWebSocketClient:
                     raise ValueError("STILL Missing KTOKEN")
             except Exception as e:
                 self.logger.error(f"🛑 🛑 🛑 🛑 Failed to refresh token: {e}")
-                return
+                raise
         
         # Pass token to all child processes
         self.enctoken = token  # Store in parent
+        encoded_token = token.encode("utf-8")
+        if len(encoded_token) >= len(self.shared_token):
+            raise ValueError("Kite token exceeds shared token buffer")
+        self.shared_token.value = encoded_token
         if len(self.token_batches) == 0:
             self._build_tokens()
+        if not self.token_batches:
+            raise RuntimeError("No NSE EQ instruments available for WebSocket subscription")
+        if len(self.token_batches) > 3:
+            raise ValueError(
+                "NSE EQ subscription exceeds Kite's three-connection limit "
+                f"({sum(len(batch) for batch in self.token_batches)} instruments)."
+            )
 
         num_batches = len(self.token_batches)
         total_instruments = sum(len(batch) for batch in self.token_batches)
@@ -953,7 +893,8 @@ class ZerodhaWebSocketClient:
                 0 if "PKDevTools_Default_Log_Level" not in os.environ.keys()
                 else int(os.environ["PKDevTools_Default_Log_Level"]),
                 self.token_refresh_callback,
-                self.drop_counter,
+                self.token_refresh_lock,
+                self.shared_token,
             )
             process_args.append(base_args)
 

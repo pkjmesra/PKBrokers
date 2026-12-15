@@ -60,6 +60,7 @@ class TestKiteInstruments(unittest.TestCase):
                 segment="NSE",
                 exchange="NSE",
                 last_updated=datetime.now().isoformat(),
+                nse_stock=True,
             ),
             Instrument(
                 instrument_token=67890,
@@ -105,6 +106,7 @@ class TestKiteInstruments(unittest.TestCase):
 12345,TEST1,RELIANCE,Reliance Industries,2500.50,,,0.05,1,EQ,NSE,NSE
 12345,TEST2,TCS,TCS,2500.50,,,0.05,1,EQ,NSE,NSE
 67890,TEST3,NIFTY50,Nifty 50 Index,18000.75,,,0.05,75,IND,INDICES,NSE
+45678,TEST4,RELIANCE-FUT,Reliance Future,2500.50,2026-06-25,0,0.05,1,FUT,NFO,NSE
 """.encode("utf-8")
         mock_response.raise_for_status.return_value = None
         mock_get.return_value = mock_response
@@ -154,13 +156,17 @@ class TestKiteInstruments(unittest.TestCase):
 
         # Get NSE equities
         equities = self.instruments.get_equities(segment="NSE")
-        self.assertEqual(len(equities), 2)
+        self.assertEqual(len(equities), 1)
         self.assertEqual(equities[0]["tradingsymbol"], "RELIANCE")
 
-        # # Get indices
-        # indices = self.instruments.get_equities(segment="INDICES")
-        # self.assertEqual(len(indices), 2)
-        # self.assertEqual(indices[0]["tradingsymbol"], "NIFTY50")
+        # NSE indices are not equity subscriptions, even if marked EQ in the CSV.
+        indices = self.instruments.get_equities(segment="INDICES")
+        self.assertEqual([item["tradingsymbol"] for item in indices], ["NIFTY50"])
+
+        nse_stocks = self.instruments.get_equities(
+            segment="NSE", only_nse_stocks=True
+        )
+        self.assertEqual([item["tradingsymbol"] for item in nse_stocks], ["RELIANCE"])
 
     def test_normalize_instrument(self):
         """Test data normalization"""
@@ -198,7 +204,10 @@ class TestKiteInstruments(unittest.TestCase):
         self.assertTrue(self.instruments._needs_refresh())
 
         # Test fresh database
-        self.instruments.sync_instruments()
+        with patch.object(
+            self.instruments, "fetch_instruments", return_value=self.sample_instruments
+        ):
+            self.assertTrue(self.instruments.sync_instruments())
         self.assertFalse(self.instruments._needs_refresh())
 
         # Test stale data (exactly 24 hours old)
@@ -206,6 +215,17 @@ class TestKiteInstruments(unittest.TestCase):
         with self.instruments._get_connection() as conn:
             conn.execute("UPDATE instruments SET last_updated=?", (test_time,))
         self.assertTrue(self.instruments._needs_refresh())
+
+    def test_failed_refresh_preserves_cached_instruments(self):
+        self.instruments._store_instruments(self.sample_instruments)
+        with patch.object(self.instruments, "_needs_refresh", return_value=True), patch.object(
+            self.instruments, "fetch_instruments", side_effect=RuntimeError("offline")
+        ):
+            self.assertFalse(self.instruments.sync_instruments())
+        self.assertEqual(self.instruments.get_instrument_count(), 2)
+        self.assertEqual(
+            len(self.instruments.get_equities(segment="NSE")), 1
+        )
 
         # Test same-day but old data
         test_time = PKDateUtilities.previousTradingDate() - timedelta(hours=2)

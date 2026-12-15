@@ -100,19 +100,25 @@ class TestPKTickBotDataFlow:
             assert path is None or isinstance(path, str)
             assert latest_date is None or isinstance(latest_date, datetime)
     
-    def test_github_download_urls(self):
-        """Test that download_from_github tries correct URLs."""
+    @patch("pkbrokers.bot.dataSharingManager.requests.get")
+    def test_github_download_urls(self, mock_get):
+        """Test candidate URL paths without relying on network availability."""
         from pkbrokers.bot.dataSharingManager import DataSharingManager
         
         with tempfile.TemporaryDirectory() as tmpdir:
             data_mgr = DataSharingManager(data_dir=tmpdir)
-            
-            # This will attempt real downloads - may fail due to network
-            # but tests the URL construction logic
-            success, path = data_mgr.download_from_github(file_type="daily", validate_freshness=False)
-            
-            # Result depends on network/availability
-            assert isinstance(success, bool)
+            mock_get.return_value.status_code = 404
+
+            success, path, stale_seconds = data_mgr.download_from_github(
+                file_type="daily", validate_freshness=False
+            )
+
+        assert not success
+        assert path is None
+        assert stale_seconds == 0
+        urls = [call.args[0] for call in mock_get.call_args_list]
+        assert "/actions-data-download/actions-data-download/stock_data_" in urls[0]
+        assert "/actions-data-download/results/Data/stock_data_" in urls[1]
     
     def test_should_commit_market_close(self):
         """Test that should_commit returns True near market close."""

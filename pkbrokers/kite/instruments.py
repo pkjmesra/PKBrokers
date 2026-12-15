@@ -602,7 +602,7 @@ class KiteInstruments:
 
     def _filter_instrument(self, instrument: Instrument) -> bool:
         """
-        Filter instruments based on criteria for equity trading.
+        Include every NSE cash-market equity instrument and no derivatives or indices.
 
         Args:
             instrument: Instrument object to filter
@@ -610,51 +610,18 @@ class KiteInstruments:
         Returns:
             bool: True if instrument should be included, False otherwise
 
-        Filter Criteria:
-            - NSE exchange and segment
-            - Equity instrument type (EQ)
-            - Valid name
-            - Either in NSE symbol list or is Nifty 50/Sensex index
+        Instrument CSV fields are authoritative; the external NSE symbol list can lag
+        newly listed instruments and must not decide subscription coverage.
         """
-        nse_symbols = self._get_nse_trading_symbols()
-
-        # Include all NSE INDICES and BSE SENSEX
-        indices_conditions = (
-            instrument.exchange == "NSE"
-            and instrument.segment == "INDICES"
-            and instrument.instrument_type == "EQ"
-        ) or instrument.instrument_token in [NIFTY_50, BSE_SENSEX]
-        basic_conditions = (
+        is_nse_equity = (
             instrument.exchange == "NSE"
             and instrument.segment == "NSE"
             and instrument.instrument_type == "EQ"
-            and instrument.name is not None
         )
-        if nse_symbols:
-            kite_nse_normalized_symbol = instrument.tradingsymbol.replace("-BE", "").replace("-BZ", "").replace("-SM", "").replace("ST", "").replace("EQ", "")
-            # Use NSE symbol list as the primary filter
-            in_nse_symbols_or_indices = (basic_conditions and (
-                kite_nse_normalized_symbol in nse_symbols) or indices_conditions
-            )
-            if in_nse_symbols_or_indices:
-                self._filtered_trading_symbols.append(kite_nse_normalized_symbol)
-                self.kite_instruments[instrument.instrument_token] = instrument
-            # else:
-            #     # if basic_conditions:
-            #     self.logger.debug(f"Filtered Out:{instrument.tradingsymbol}")
-            return in_nse_symbols_or_indices
-
-        else:
-            # Fall back to original filtering logic
-            return (
-                basic_conditions
-                and "-" not in instrument.tradingsymbol
-                and 1 <= instrument.lot_size <= 100
-                and "ETF" not in instrument.tradingsymbol
-                and instrument.tradingsymbol[0].isupper()
-                if instrument.tradingsymbol
-                else False
-            )
+        if is_nse_equity:
+            self._filtered_trading_symbols.append(instrument.tradingsymbol)
+            self.kite_instruments[instrument.instrument_token] = instrument
+        return is_nse_equity
 
     def fetch_instruments(self, reTrial=False) -> List[Instrument]:
         """
@@ -672,7 +639,7 @@ class KiteInstruments:
             Includes error handling and logging for failed requests.
         """
         if self.kite_instruments is not None and len(self.kite_instruments.keys()) > 0:
-            return self.kite_instruments.values()
+            return list(self.kite_instruments.values())
 
         url = f"{self.base_url}/instruments/NSE"
         self.logger.debug(f"Fetching instruments from {url}")
@@ -825,8 +792,10 @@ class KiteInstruments:
             if self._needs_refresh():
                 self.logger.debug("Starting instruments sync")
                 begin_time = time.time()
-                self._init_db(drop_table=True)
                 instruments = self.fetch_instruments() if force_fetch else instruments
+                if not instruments:
+                    self.logger.error("Instrument refresh returned no NSE equity instruments; keeping cached data")
+                    return False
                 self._store_instruments(instruments)
                 self.logger.debug(
                     f"Synced NSE Instruments in: {'%.3f' % (time.time() - begin_time)} sec."
@@ -933,10 +902,13 @@ class KiteInstruments:
 
         # Build safe SQL query
         columns_sql = ", ".join(requested_columns)
-        params = []
+        params = [segment]
         query = f"""
             SELECT {columns_sql} FROM instruments
+            WHERE exchange = 'NSE' AND segment = ? AND instrument_type = 'EQ'
             """
+        if only_nse_stocks:
+            query += " AND nse_stock = 1"
 
         try:
             with self._get_connection() as conn:
