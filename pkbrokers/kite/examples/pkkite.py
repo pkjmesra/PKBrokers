@@ -145,7 +145,15 @@ def validate_credentials():
     return True
 
 
-def kite_ticks(stop_queue=None, parent=None, test_mode=False, ws_stop_event=None, shared_stats=None, child_process_ref=None):
+def kite_ticks(
+    stop_queue=None,
+    parent=None,
+    test_mode=False,
+    ws_stop_event=None,
+    shared_stats=None,
+    child_process_ref=None,
+    ticks_file_path=None,
+):
     import signal
 
     from pkbrokers.kite.kiteTokenWatcher import KiteTokenWatcher
@@ -167,7 +175,10 @@ def kite_ticks(stop_queue=None, parent=None, test_mode=False, ws_stop_event=None
             'ticks_processed': 0,
             'uptime_seconds': 0,
         }
-    watcher = KiteTokenWatcher(shared_stats=shared_stats)
+    watcher = KiteTokenWatcher(
+        json_output_path=ticks_file_path,
+        shared_stats=shared_stats,
+    )
     print("We're now ready to begin listening to ticks from Zerodha's Kite...")
     
     # Store the stop event in watcher for WebSocket processes

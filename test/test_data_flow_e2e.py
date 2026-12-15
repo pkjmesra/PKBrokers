@@ -313,6 +313,104 @@ class TestTickBot:
         assert hasattr(bot, 'handle_document_received')
         assert hasattr(bot, 'send_zipped_ticks')  # ticks command handler
 
+    def test_status_uses_shared_stats_without_creating_a_second_candle_store(self):
+        from pkbrokers.bot.tickbot import PKTickBot
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ticks_path = os.path.join(tmpdir, "ticks.json")
+            with open(ticks_path, "w") as file:
+                json.dump({"256265": {"instrument_token": 256265}}, file)
+
+            shared_stats = {
+                "instrument_count": 2649,
+                "instruments_with_ticks": 2649,
+                "ticks_processed": 2649,
+                "uptime_seconds": 84,
+                "last_tick_time": 0,
+            }
+            bot = PKTickBot(
+                bot_token="test_token",
+                ticks_file_path=ticks_path,
+                chat_id="123456",
+                shared_stats=shared_stats,
+            )
+            bot._shouldAvoidResponse = Mock(return_value=False)
+            update = SimpleNamespace(
+                message=Mock(),
+                callback_query=None,
+                channel_post=None,
+                edited_channel_post=None,
+            )
+
+            with patch(
+                "pkbrokers.kite.inMemoryCandleStore.get_candle_store"
+            ) as get_candle_store:
+                bot.status(update, None)
+
+            get_candle_store.assert_not_called()
+            status_message = update.message.reply_text.call_args.args[0]
+            assert "Registered instruments: 2649" in status_message
+            assert "Instruments: 1" in status_message
+
+    def test_kite_ticks_passes_the_shared_ticks_path_to_the_watcher(self, tmp_path):
+        from pkbrokers.kite.examples.pkkite import kite_ticks
+
+        watcher = Mock()
+        ticks_path = str(tmp_path / "ticks.json")
+        shared_stats = {}
+        with patch(
+            "pkbrokers.kite.kiteTokenWatcher.KiteTokenWatcher",
+            return_value=watcher,
+        ) as watcher_class:
+            kite_ticks(
+                stop_queue=Mock(),
+                shared_stats=shared_stats,
+                ticks_file_path=ticks_path,
+            )
+
+        watcher_class.assert_called_once_with(
+            json_output_path=ticks_path,
+            shared_stats=shared_stats,
+        )
+        watcher.watch.assert_called_once_with(test_mode=False)
+
+    def test_kite_worker_resets_stats_from_a_previous_run(self, tmp_path):
+        from pkbrokers.bot.orchestrator import PKTickOrchestrator
+
+        shared_stats = {
+            "instrument_count": 2649,
+            "instruments_with_ticks": 2649,
+            "ticks_processed": 2649,
+            "uptime_seconds": 84,
+            "candles_created": 100,
+            "candles_completed": 100,
+            "last_tick_time": 123,
+        }
+        environment = Mock(KTOKEN="x" * 100, TBTOKEN="test", CHAT_ID="123")
+
+        with patch("pkbrokers.bot.orchestrator.setupLogger"), \
+            patch("pkbrokers.bot.orchestrator.log.default_logger"), \
+            patch("pkbrokers.bot.orchestrator.PKEnvironment", return_value=environment), \
+            patch("pkbrokers.bot.orchestrator.threading.Thread") as thread_class, \
+            patch("pkbrokers.kite.examples.pkkite.kite_ticks") as kite_ticks:
+            PKTickOrchestrator.run_kite_ticks(
+                bot_token=None,
+                ticks_file_path=str(tmp_path / "ticks.json"),
+                chat_id=None,
+                shared_stats=shared_stats,
+                stats_queue=Mock(),
+                child_process_ref=Mock(),
+                ws_stop_event=Mock(),
+                stop_queue=Mock(),
+            )
+
+        assert shared_stats["ticks_processed"] == 0
+        assert shared_stats["instruments_with_ticks"] == 0
+        assert shared_stats["last_tick_time"] == 0
+        assert shared_stats["start_time"] > 0
+        thread_class.return_value.start.assert_called_once()
+        kite_ticks.assert_called_once()
+
     def test_test_ticks_uses_orchestrator_without_starting_duplicate_watcher(self):
         from pkbrokers.bot.tickbot import PKTickBot
 

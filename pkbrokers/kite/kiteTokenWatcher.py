@@ -2031,7 +2031,7 @@ class KiteTokenWatcher:
         if json_path:
             self._candle_store.save_ticks_json(json_path)
         elif json_path is None:
-            self._candle_store.save_ticks_json()
+            self._candle_store.save_ticks_json(self.json_output_path)
         
         if pickle_path:
             data = self._candle_store.export_to_pickle_format()
@@ -2084,7 +2084,7 @@ class KiteTokenWatcher:
         
         # Save candle store data before shutdown
         try:
-            self._candle_store.save_ticks_json()
+            self._candle_store.save_ticks_json(self.json_output_path)
             self.logger.info("Saved candle store to ticks.json")
         except Exception as e:
             self.logger.error(f"🛑 🛑 🛑 🛑 Error saving candle store: {e}")

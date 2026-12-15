@@ -508,34 +508,48 @@ class PKTickBot:
             
             # Add candle store diagnostics
             try:
-                # Add debug logging
-                self.logger.debug(f"PKTickBot: shared_stats type={type(self.shared_stats)}, content={dict(self.shared_stats) if self.shared_stats else 'None'}")
-                # Read from shared_stats instead of calling get_candle_store directly
-                from pkbrokers.kite.inMemoryCandleStore import get_candle_store
-                candle_store = get_candle_store()
-                if self.shared_stats:
-                    stats = self.shared_stats
+                if not self.orchestrator_managed:
+                    status_msg += (
+                        "📊 Candle Store Status: unavailable "
+                        "(bot is not connected to a watcher)\n\n"
+                    )
                 else:
-                    stats = {} # Default to empty if shared_stats is not populated yet
-                    self.logger.warning("⚠️ shared_stats is None in status command!")
+                    import pytz
 
-                import pytz
-                ist = pytz.timezone('Asia/Kolkata')
-                status_msg += "📊 Candle Store Status:\n"
-                status_msg += f"  • Registered instruments: {stats.get('instrument_count', candle_store.get_stats().get('instrument_count', 0))}\n"
-                status_msg += f"  • Instruments with ticks: {stats.get('instruments_with_ticks', candle_store.get_stats().get('instruments_with_ticks', 0))}\n"
-                status_msg += f"  • Total ticks processed: {stats.get('ticks_processed', 0)}\n"
-                status_msg += f"  • Uptime: {stats.get('uptime_seconds', candle_store.get_stats().get('uptime_seconds', 0)):.0f}s\n"
-                timestamp = stats.get('last_tick_time', candle_store.get_stats().get('last_tick_time', None))
-                dt_timestamp = datetime.fromtimestamp(timestamp, tz=ist) if (timestamp and timestamp > 0) else timestamp
-                if isinstance(dt_timestamp, datetime) and dt_timestamp > PKDateUtilities.currentDateTime():
-                    # For some reason, at times, the timestamp can be in the future 
-                    # (possibly due to incorrect timestamps from source). In such cases, 
-                    # we will log a warning and use the current time instead to avoid 
-                    # future timestamps in the output.
-                    dt_timestamp = dt_timestamp - timedelta(hours=5, minutes=30)
-                status_msg += f"  • Last Tick: {dt_timestamp}\n\n"
-                
+                    stats = self.shared_stats
+                    ist = pytz.timezone("Asia/Kolkata")
+                    status_msg += "📊 Candle Store Status:\n"
+                    status_msg += (
+                        f"  • Registered instruments: "
+                        f"{stats.get('instrument_count', 0)}\n"
+                    )
+                    status_msg += (
+                        f"  • Instruments with ticks: "
+                        f"{stats.get('instruments_with_ticks', 0)}\n"
+                    )
+                    status_msg += (
+                        f"  • Total ticks processed: "
+                        f"{stats.get('ticks_processed', 0)}\n"
+                    )
+                    status_msg += (
+                        f"  • Uptime: {stats.get('uptime_seconds', 0):.0f}s\n"
+                    )
+                    timestamp = stats.get("last_tick_time")
+                    dt_timestamp = (
+                        datetime.fromtimestamp(timestamp, tz=ist)
+                        if timestamp and timestamp > 0
+                        else timestamp
+                    )
+                    if (
+                        isinstance(dt_timestamp, datetime)
+                        and dt_timestamp > PKDateUtilities.currentDateTime()
+                    ):
+                        self.logger.warning(
+                            "Candle store reported a future tick timestamp; "
+                            "showing the timestamp adjusted by the timezone offset"
+                        )
+                        dt_timestamp -= timedelta(hours=5, minutes=30)
+                    status_msg += f"  • Last Tick: {dt_timestamp}\n\n"
             except Exception as e:
                 status_msg += f"📊 Candle Store: Error - {e}\n\n"
             

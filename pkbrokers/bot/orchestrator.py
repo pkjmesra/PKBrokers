@@ -141,7 +141,11 @@ class PKTickOrchestrator:
         # Store only primitive data types that can be pickled
         self.bot_token = bot_token
         self.bridge_bot_token = bridge_bot_token
-        self.ticks_file_path = ticks_file_path
+        self.ticks_file_path = os.path.abspath(
+            ticks_file_path
+            or os.environ.get("PKBROKERS_TICKS_PATH")
+            or os.path.join(Archiver.get_user_data_dir(), "ticks.json")
+        )
         self.chat_id = chat_id
         self.bot_process = None
         self.kite_process = None
@@ -319,6 +323,19 @@ class PKTickOrchestrator:
         # Initialize logger in this process
         setupLogger()
         logger = log.default_logger()
+        if shared_stats is not None:
+            shared_stats.update(
+                {
+                    "instrument_count": 0,
+                    "instruments_with_ticks": 0,
+                    "ticks_processed": 0,
+                    "uptime_seconds": 0,
+                    "candles_created": 0,
+                    "candles_completed": 0,
+                    "last_tick_time": 0,
+                    "start_time": time.time(),
+                }
+            )
         # Debug - log the shared_stats at entry
         logger.debug(f"run_kite_ticks received shared_stats: {dict(shared_stats) if shared_stats else 'None'}")
         logger.debug(f"shared_stats type: {type(shared_stats)}")
@@ -330,8 +347,10 @@ class PKTickOrchestrator:
         logger.info(f"KTOKEN length: {len(token) if token else 0}")
         if not token or len(token) < 80:
             logger.error(f"Invalid or missing KTOKEN: {token} – kite process will fail")
-        ticks_file_path = ticks_file_path or os.path.join(
-            Archiver.get_user_data_dir(), "ticks.json"
+        ticks_file_path = os.path.abspath(
+            ticks_file_path
+            or os.environ.get("PKBROKERS_TICKS_PATH")
+            or os.path.join(Archiver.get_user_data_dir(), "ticks.json")
         )
         
         try:
@@ -424,7 +443,13 @@ class PKTickOrchestrator:
                         logger.error(f"🛑 🛑 🛑 🛑 Fatal error in stats_sender: {e}", exc_info=True)
                         time.sleep(5)  # Brief pause before retrying
             threading.Thread(target=stats_sender, daemon=True).start()
-            kite_ticks(stop_queue=stop_queue, ws_stop_event=ws_stop_event, shared_stats=shared_stats, child_process_ref=child_process_ref)
+            kite_ticks(
+                stop_queue=stop_queue,
+                ws_stop_event=ws_stop_event,
+                shared_stats=shared_stats,
+                child_process_ref=child_process_ref,
+                ticks_file_path=ticks_file_path,
+            )
         except KeyboardInterrupt:
             logger.info("kite_ticks process interrupted")
         except Exception as e:
@@ -443,8 +468,10 @@ class PKTickOrchestrator:
         env = PKEnvironment()
         bot_token = bot_token or env.TBTOKEN
         chat_id = chat_id or env.CHAT_ID
-        ticks_file_path = ticks_file_path or os.path.join(
-            Archiver.get_user_data_dir(), "ticks.json"
+        ticks_file_path = os.path.abspath(
+            ticks_file_path
+            or os.environ.get("PKBROKERS_TICKS_PATH")
+            or os.path.join(Archiver.get_user_data_dir(), "ticks.json")
         )
         
         try:
