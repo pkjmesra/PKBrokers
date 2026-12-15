@@ -262,6 +262,30 @@ class TestOrchestrator:
         
         assert callable(orchestrate)
 
+    def test_kite_process_stop_signals_watcher_before_closing_process(self):
+        from pkbrokers.bot.orchestrator import PKTickOrchestrator
+
+        orchestrator = PKTickOrchestrator.__new__(PKTickOrchestrator)
+        process = Mock()
+        process.is_alive.side_effect = [True, False, False, False]
+        old_stop_queue = Mock()
+        new_stop_queue = Mock()
+        orchestrator.kite_process = process
+        orchestrator.stop_queue = old_stop_queue
+        orchestrator.ws_stop_event = Mock()
+        orchestrator.manager = Mock()
+        orchestrator.manager.Queue.return_value = new_stop_queue
+
+        orchestrator._stop_managed_kite_process()
+
+        old_stop_queue.put.assert_called_once_with("STOP")
+        process.join.assert_called_once_with(timeout=20)
+        process.close.assert_called_once()
+        orchestrator.ws_stop_event.set.assert_called_once()
+        orchestrator.ws_stop_event.clear.assert_called_once()
+        assert orchestrator.kite_process is None
+        assert orchestrator.stop_queue is new_stop_queue
+
 
 class TestTickBot:
     """Test PKTickBot functionality."""
@@ -288,6 +312,59 @@ class TestTickBot:
         assert hasattr(bot, 'request_data')
         assert hasattr(bot, 'handle_document_received')
         assert hasattr(bot, 'send_zipped_ticks')  # ticks command handler
+
+    def test_test_ticks_uses_orchestrator_without_starting_duplicate_watcher(self):
+        from pkbrokers.bot.tickbot import PKTickBot
+
+        shared_stats = {}
+        bot = PKTickBot(
+            bot_token="test_token",
+            ticks_file_path="/tmp/ticks.json",
+            chat_id="123456",
+            shared_stats=shared_stats,
+        )
+        bot._shouldAvoidResponse = Mock(return_value=False)
+        update = SimpleNamespace(
+            message=Mock(),
+            callback_query=None,
+            channel_post=None,
+            edited_channel_post=None,
+        )
+
+        with patch("threading.Thread") as thread:
+            bot.test_ticks(update, None)
+
+        assert shared_stats["test_mode_requested"] is True
+        thread.assert_not_called()
+
+    def test_restart_watcher_requests_orchestrator_restart(self):
+        from pkbrokers.bot.tickbot import PKTickBot
+
+        shared_stats = {}
+        bot = PKTickBot(
+            bot_token="test_token",
+            ticks_file_path="/tmp/ticks.json",
+            chat_id="123456",
+            shared_stats=shared_stats,
+        )
+        bot._shouldAvoidResponse = Mock(return_value=False)
+        update = SimpleNamespace(
+            message=Mock(),
+            callback_query=None,
+            channel_post=None,
+            edited_channel_post=None,
+        )
+
+        with (
+            patch("PKDevTools.classes.Environment.PKEnvironment") as environment,
+            patch("pkbrokers.kite.examples.externals.kite_auth"),
+            patch("threading.Thread") as thread,
+        ):
+            environment.return_value.KTOKEN = "valid-token"
+            bot.restart_watcher(update, None)
+
+        assert shared_stats["restart_requested"] is True
+        thread.assert_not_called()
 
 
 class TestHistoricalDataMerge:

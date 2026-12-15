@@ -381,6 +381,18 @@ class TestJSONFileWriter:
         assert json_writer.process is process
         json_writer.stop()
 
+    def test_stop_does_not_remove_another_writers_pid_file(
+        self, json_writer, temp_json_file
+    ):
+        pid_file = temp_json_file + ".pid"
+        with open(pid_file, "w") as file:
+            file.write(str(os.getpid()))
+
+        json_writer.stop()
+
+        with open(pid_file, "r") as file:
+            assert file.read() == str(os.getpid())
+
 
 class TestTickHealthMonitor:
     """Test suite for TickHealthMonitor class"""

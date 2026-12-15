@@ -1150,13 +1150,23 @@ class JSONFileWriter:
                 self.process.terminate()
                 self.process.join(timeout=5)
         self._started = False
-        # Clean up PID file
-        try:
+        if self.process is not None and self.process.pid is not None:
             pid_file = self.json_file_path + ".pid"
-            if os.path.exists(pid_file):
-                os.unlink(pid_file)
-        except Exception as e:
-            self.logger.error(f"🛑 🛑 🛑 🛑 Error cleaning up PID file: {e}")
+            try:
+                with open(pid_file, "r") as file:
+                    owner_pid = int(file.read().strip())
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError) as e:
+                self.logger.error(f"🛑 🛑 🛑 🛑 Error reading PID file during cleanup: {e}")
+            else:
+                if owner_pid == self.process.pid:
+                    try:
+                        os.unlink(pid_file)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as e:
+                        self.logger.error(f"🛑 🛑 🛑 🛑 Error cleaning up PID file: {e}")
         
         self.logger.warning("⚠️ JSON writer stopped")
 
@@ -1276,11 +1286,9 @@ class KiteTokenWatcher:
         """
         self._stop_queue = stop_queue
         self._start_stop_listener()
-        # DEBUG CRASH TEST REGION BELOW THIS LINE - USE WITH CAUTION - ONLY FOR TESTING RECOVERY AND RESILIENCE OF THE ORCHESTRATOR
-        self._start_command_listener()
 
     def _start_stop_listener(self):
-        """Start a thread to listen for stop signals from the queue"""
+        """Start one thread to handle stop and test commands from the queue."""
         if self._stop_queue is None:
             return
 
@@ -1296,6 +1304,12 @@ class KiteTokenWatcher:
                             )
                             self.stop()
                             break
+                        if signal == "FILL_QUEUE":
+                            self._simulate_queue_fill()
+                        elif signal == "DEADLOCK_CONSUMER":
+                            self._simulate_deadlock()
+                        elif signal == "CRASH_CONSUMER":
+                            self._simulate_crash()
                     time.sleep(0.1)
                 except Empty:
                     continue
@@ -2095,25 +2109,6 @@ class KiteTokenWatcher:
         if not self._shutdown_event.is_set():
             self.logger.debug("Auto-cleanup in destructor")
             self.stop()
-
-    # DEBUG CRASH TEST REGION BELOW THIS LINE - USE WITH CAUTION - ONLY FOR TESTING RECOVERY AND RESILIENCE OF THE ORCHESTRATOR
-    def _start_command_listener(self):
-        """Listen for special commands from the orchestrator (used for failure simulation)."""
-        def listen():
-            while not self._shutdown_event.is_set():
-                try:
-                    if self._stop_queue and not self._stop_queue.empty():
-                        cmd = self._stop_queue.get(timeout=0.5)
-                        if cmd == "FILL_QUEUE":
-                            self._simulate_queue_fill()
-                        elif cmd == "DEADLOCK_CONSUMER":
-                            self._simulate_deadlock()
-                        elif cmd == "CRASH_CONSUMER":
-                            self._simulate_crash()
-                except Exception:
-                    pass
-                time.sleep(0.1)
-        threading.Thread(target=listen, daemon=True).start()
 
     def _simulate_queue_fill(self):
         """Fill the _watcher_queue with dummy ticks to cause backpressure."""

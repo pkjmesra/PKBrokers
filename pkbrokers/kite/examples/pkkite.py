@@ -132,7 +132,7 @@ except BaseException as e:
 
 args = argsv[0]
 
-TEST_WAIT_TIME_SEC = 60  # Time to wait before auto-stopping the watcher in test mode, can be adjusted as needed
+TEST_WAIT_TIME_SEC = 180
 
 
 def validate_credentials():

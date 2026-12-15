@@ -463,6 +463,54 @@ class PKTickOrchestrator:
         if hasattr(self, "test_mode"):
             self.test_mode = True
 
+    def _launch_kite_process(self):
+        self.kite_process = self.mp_context.Process(
+            target=PKTickOrchestrator.run_kite_ticks,
+            args=(
+                self.bot_token,
+                self.ticks_file_path,
+                self.chat_id,
+                self.shared_stats,
+                self.stats_queue,
+                self.child_process_ref,
+                self.ws_stop_event,
+                self.stop_queue,
+            ),
+            name="KiteTicksProcess",
+        )
+        self.kite_process.daemon = False
+        self.kite_process.start()
+
+    def _stop_managed_kite_process(self):
+        process = self.kite_process
+        if process is None:
+            return
+
+        if process.is_alive():
+            self.ws_stop_event.set()
+            try:
+                self.stop_queue.put("STOP")
+            except Exception as e:
+                default_logger().warning(f"Could not request graceful Kite shutdown: {e}")
+            process.join(timeout=20)
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=5)
+            if process.is_alive():
+                raise RuntimeError("Kite process could not be stopped")
+
+        process.close()
+        self.kite_process = None
+        self.ws_stop_event.clear()
+        self.stop_queue = self.manager.Queue()
+
+    def restart_kite_process(self):
+        self._stop_managed_kite_process()
+        self._launch_kite_process()
+
     def start(self):
         """Start both processes based on market conditions"""
         # Initialize logger in main process
@@ -490,17 +538,9 @@ class PKTickOrchestrator:
 
         # Start kite_ticks process only during market hours and non-holidays
         if self.should_run_kite_process():
-            self.kite_process = self.mp_context.Process(
-                target=PKTickOrchestrator.run_kite_ticks, 
-                args=(self.bot_token, self.ticks_file_path, self.chat_id, 
-                      self.shared_stats, self.stats_queue, self.child_process_ref, 
-                      self.ws_stop_event, self.stop_queue), 
-                name="KiteTicksProcess"
-            )
+            self._launch_kite_process()
             logger.debug(f"start: Orchestrator shared_stats id: {id(self.shared_stats)}")
             logger.debug(f"start: Orchestrator shared_stats type: {type(self.shared_stats)}")
-            self.kite_process.daemon = False
-            self.kite_process.start()
             logger.info("Kite ticks process started (market hours)")
             from pkbrokers.kite.examples.pkkite import commit_ticks
             commit_ticks(file_name="ticks.json")
@@ -595,31 +635,21 @@ class PKTickOrchestrator:
         """Restart kite process if market conditions change"""
         logger = default_logger()
         if self.test_mode:
-            logger.warning("⚠️ Running in TEST mode! Skipping test to re-run/stop Kite process!")
+            logger.info("Running Kite watcher for a test request")
         current_should_run = self.should_run_kite_process() or self.test_mode
         kite_running = self.kite_process and self.kite_process.is_alive()
 
         # If kite should run but isn't running, start it
         if current_should_run and not kite_running:
             logger.info("Market hours started - starting kite process")
-            self.kite_process = self.mp_context.Process(
-                target=PKTickOrchestrator.run_kite_ticks, 
-                args=(self.bot_token, self.ticks_file_path, self.chat_id, 
-                      self.shared_stats, self.stats_queue, self.child_process_ref, 
-                      self.ws_stop_event, self.stop_queue), 
-                name="KiteTicksProcess"
-            )
+            self._launch_kite_process()
             logger.debug(f"restart_kite_process_if_needed: Orchestrator shared_stats id: {id(self.shared_stats)}")
             logger.debug(f"restart_kite_process_if_needed: Orchestrator shared_stats type: {type(self.shared_stats)}")
-            self.kite_process.daemon = False
-            self.kite_process.start()
 
         # If kite is running but shouldn't be, stop it
         elif not current_should_run and kite_running:
             logger.warning("⚠️ Market hours ended - stopping kite process")
-            self.kite_process.terminate()
-            self.kite_process.join(timeout=5)
-            self.kite_process = None
+            self._stop_managed_kite_process()
 
     def run(self):
         """Main run method with graceful shutdown handling and periodic data refresh."""
@@ -824,7 +854,14 @@ class PKTickOrchestrator:
                 if 'test_mode_requested' in self.shared_stats and self.shared_stats['test_mode_requested']:
                     logger.info("Test mode requested by bot")
                     self.test_mode = True
+                    test_mode_counter = 0
                     self.shared_stats['test_mode_requested'] = False # Reset the flag
+
+                if self.shared_stats.get('restart_requested', False):
+                    self.shared_stats['restart_requested'] = False
+                    self.test_mode = True
+                    test_mode_counter = 0
+                    self.restart_kite_process()
 
                 # Check market conditions every 30 seconds for kite process
                 current_time = time.time()
@@ -835,7 +872,7 @@ class PKTickOrchestrator:
                     self.restart_kite_process_if_needed()
                     if self.test_mode:
                         test_mode_counter += 1
-                    if test_mode_counter >= 5:
+                    if test_mode_counter >= 7:
                         self.test_mode = False
                         test_mode_counter = 0
                     last_market_check = current_time

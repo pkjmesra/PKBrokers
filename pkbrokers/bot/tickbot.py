@@ -91,6 +91,7 @@ class PKTickBot:
         self.logger = logging.getLogger(__name__)
         self.conflict_detected = False
         self.parent = None
+        self.orchestrator_managed = shared_stats is not None
         self.shared_stats = shared_stats if shared_stats is not None else {}
 
     def start(self, update: Update, context: CallbackContext) -> None:
@@ -181,17 +182,17 @@ class PKTickBot:
                 update.message.reply_text(APOLOGY_TEXT)
             return
 
-        if self.shared_stats is not None:
+        if self.orchestrator_managed:
             self.shared_stats['test_mode_requested'] = True
-
-        def kite_trigger():
-            from pkbrokers.kite.examples.pkkite import kite_ticks
-            kite_ticks(test_mode=True)
-        import threading
-        kite_thread = threading.Thread(
-            target=kite_trigger, daemon=True, name="kill_watcher"
-        )
-        kite_thread.start()
+        else:
+            def kite_trigger():
+                from pkbrokers.kite.examples.pkkite import kite_ticks
+                kite_ticks(test_mode=True)
+            import threading
+            kite_thread = threading.Thread(
+                target=kite_trigger, daemon=True, name="kill_watcher"
+            )
+            kite_thread.start()
         
         if update is not None:
             update.message.reply_text(
@@ -219,21 +220,23 @@ class PKTickBot:
             # Step 2: Start tick watcher
             update.message.reply_text("🔄 Step 2/2: Starting tick watcher...")
 
-            if self.shared_stats is not None:
-                self.shared_stats['test_mode_requested'] = True
-            
-            def start_watcher():
-                from pkbrokers.kite.examples.pkkite import kite_ticks
-                kite_ticks(test_mode=False)  # Full mode, not test
-            
-            import threading
-            watcher_thread = threading.Thread(
-                target=start_watcher, daemon=True, name="tick_watcher_restart"
-            )
-            watcher_thread.start()
-            
+            if self.orchestrator_managed:
+                self.shared_stats['restart_requested'] = True
+                status = "✅ Tick watcher restart requested!"
+            else:
+                def start_watcher():
+                    from pkbrokers.kite.examples.pkkite import kite_ticks
+                    kite_ticks(test_mode=False)
+
+                import threading
+                watcher_thread = threading.Thread(
+                    target=start_watcher, daemon=True, name="tick_watcher_restart"
+                )
+                watcher_thread.start()
+                status = "✅ Tick watcher restarted!"
+
             update.message.reply_text(
-                "✅ Tick watcher restarted!\n\n"
+                f"{status}\n\n"
                 "Wait 1-2 minutes for instruments to load, then try:\n"
                 "• /status - Check if instruments are loading\n"
                 "• /ticks - Get the tick data"
