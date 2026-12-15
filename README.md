@@ -46,6 +46,23 @@
 
 This library is part of the [PKScreener](https://github.com/pkjmesra/PKScreener) ecosystem.
 
+### Role in the PKScreener ecosystem
+
+PKBrokers is independently installable, but it is also one part of the data stack used by PKScreener:
+
+```text
+PKScreener scanners
+       |
+       +-- PKDevTools.PKDataProvider -- optional live candles from PKBrokers
+       |                                  or local/remote cached candles
+       +-- PKNSETools ------------------ NSE data and instrument helpers
+       |
+       +-- PKBrokers ------------------- Kite auth, instruments, ticks,
+                                          candle aggregation and storage
+```
+
+PKBrokers directly uses **PKDevTools** for shared logging, environment/secrets, date utilities, caching, multiprocessing, and GitHub operations. It uses **PKNSETools** for NSE stock-data helpers when working with instruments. PKScreener consumes the broker's real-time provider through PKDevTools and also depends on PKBrokers for the standalone `pkkite` application. Kite account credentials are only needed for the corresponding broker operations; the repository's scheduled GitHub workflows additionally require repository secrets.
+
 ---
 
 ## Installation
@@ -67,7 +84,7 @@ pip install -e .
 
 ### Requirements
 
-- Python 3.9+
+- Python 3.12 is the development and release-workflow target
 - Zerodha Kite Connect account (for real-time data)
 - See `requirements.txt` for dependencies
 
@@ -374,8 +391,16 @@ pkkite --ticks --test
 pkkite --auth
 
 # Fetch historical data
-pkkite --history=5minute
+pkkite --history=day
+
+# Maintain the tick watcher and data processes
+pkkite --orchestrate
+
+# Show supported modes and options
+pkkite --help
 ```
+
+`pkkite --ticks` and `pkkite --orchestrate` are long-running process modes suitable for a terminal, container, or service manager. This repository provides the process entry point; it does not install a platform-specific system service.
 
 ---
 
@@ -505,7 +530,7 @@ The `w1-workflow-history-data-child.yml` workflow fetches historical data from K
 **Triggering with `--history=day`**:
 ```bash
 # Via pkkite CLI
-pkkite --history=day --pastoffset=0 --verbose
+pkkite --history=day --pastoffset=0
 ```
 
 **What happens**:
@@ -687,10 +712,11 @@ pkbrokers/
 ```bash
 git clone https://github.com/pkjmesra/pkbrokers.git
 cd pkbrokers
-python -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-pip install -e .
+python3.12 -m venv .venv
+source .venv/bin/activate              # Windows PowerShell: .venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements-dev.txt
+python -m pip install -e .
 ```
 
 ### Running Tests
