@@ -25,7 +25,6 @@ SOFTWARE.
 """
 
 import asyncio
-import base64
 import json
 import multiprocessing
 import os
@@ -194,21 +193,14 @@ class WebSocketProcess:
         return f"wss://ws.zerodha.com/?{query_string}"
 
     def _build_headers(self):
-        """Generate WebSocket headers for this process."""
-        ws_key = base64.b64encode(os.urandom(16)).decode("utf-8")
+        """Return application headers; the WebSocket library builds protocol headers."""
         return {
-            "Host": "ws.zerodha.com",
-            "Connection": "Upgrade",
             "Pragma": "no-cache",
             "Cache-Control": "no-cache",
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36",
-            "Upgrade": "websocket",
             "Origin": "https://kite.zerodha.com",
-            "Sec-WebSocket-Version": "13",
             "Accept-Encoding": "gzip, deflate, br, zstd",
             "Accept-Language": "en-US,en;q=0.9",
-            "Sec-WebSocket-Key": ws_key,
-            "Sec-WebSocket-Extensions": "permessage-deflate; client_max_window_bits",
         }
 
     async def _subscribe_instruments(self, websocket, subscribe_all_indices=False):
@@ -257,6 +249,8 @@ class WebSocketProcess:
     async def _connect_websocket(self):
         """Establish and maintain WebSocket connection for this process."""
         while not self._is_stop_requested():
+            connection_stage = "connecting"
+            total_ticks_received = 0
             try:
                 async with websockets.connect(
                     self._build_websocket_url(),
@@ -271,6 +265,7 @@ class WebSocketProcess:
                         f"Websocket_index:{self.websocket_index}: Connected successfully"
                     )
                     self.websocket = websocket
+                    connection_stage = "connected"
                     
                     # Wait for initial messages
                     initial_messages = []
@@ -290,15 +285,21 @@ class WebSocketProcess:
                                 self.logger.info(
                                     f"Websocket_index:{self.websocket_index}: Received initial message: {data}"
                                 )
+                            elif data.get("type") == "error":
+                                connection_stage = "server_error"
+                                raise RuntimeError(
+                                    f"Kite websocket rejected connection: {data.get('data')}"
+                                )
                             await asyncio.sleep(GENERAL_WAIT_TIME)
 
                     # Subscribe to instruments
+                    connection_stage = f"initial_messages={len(initial_messages)}"
                     await self._subscribe_instruments(websocket)
+                    connection_stage = "subscribed"
 
                     # Main message loop
                     last_heartbeat = time.time()
                     last_tick_log = time.time()
-                    total_ticks_received = 0
                     tick_batch = 0
                     
                     while not self._is_stop_requested():
@@ -333,7 +334,11 @@ class WebSocketProcess:
                             elif isinstance(message, str):
                                 try:
                                     data = json.loads(message)
-                                    # Handle text messages if needed
+                                    if data.get("type") == "error":
+                                        self.logger.error(
+                                            f"Websocket_index:{self.websocket_index}: "
+                                            f"Kite rejected the subscription: {data.get('data')}"
+                                        )
                                 except json.JSONDecodeError:
                                     self.logger.warning(
                                         f"Websocket_index:{self.websocket_index}: Invalid JSON message: {message}"
@@ -354,7 +359,9 @@ class WebSocketProcess:
                             break
                         except websockets.exceptions.ConnectionClosedError as e:
                             self.logger.warning(
-                                f"Websocket_index:{self.websocket_index}: Connection closed: {e.code} - {e.reason}"
+                                f"Websocket_index:{self.websocket_index}: Connection closed "
+                                f"at stage={connection_stage}, ticks_received={total_ticks_received}: "
+                                f"{e.code} - {e.reason}"
                             )
                             break
                         except Exception as e:
@@ -365,13 +372,15 @@ class WebSocketProcess:
                             break
                             
                     await self._async_cleanup()
-                    
+                if not self._is_stop_requested():
+                    await asyncio.sleep(NETWORK_WAIT_TIME)
             except websockets.exceptions.ConnectionClosedError as e:
                 if not self._is_stop_requested():
-                    if hasattr(e, "code"):
-                        self.logger.warning(
-                            f"Websocket_index:{self.websocket_index}: Connection closed: {e.code} - {e.reason}"
-                        )
+                    self.logger.warning(
+                        f"Websocket_index:{self.websocket_index}: Connection closed "
+                        f"at stage={connection_stage}, ticks_received={total_ticks_received}: "
+                        f"{e.code} - {e.reason}"
+                    )
                 await asyncio.sleep(NETWORK_WAIT_TIME)
             except Exception as e:
                 if not self._is_stop_requested():
@@ -649,21 +658,14 @@ class ZerodhaWebSocketClient:
         return f"wss://ws.zerodha.com/?{query_string}"
 
     def _build_headers(self):
-        """Generate WebSocket headers."""
-        ws_key = base64.b64encode(os.urandom(16)).decode("utf-8")
+        """Return application headers; the WebSocket library builds protocol headers."""
         return {
-            "Host": "ws.zerodha.com",
-            "Connection": "Upgrade",
             "Pragma": "no-cache",
             "Cache-Control": "no-cache",
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36",
-            "Upgrade": "websocket",
             "Origin": "https://kite.zerodha.com",
-            "Sec-WebSocket-Version": "13",
             "Accept-Encoding": "gzip, deflate, br, zstd",
             "Accept-Language": "en-US,en;q=0.9",
-            "Sec-WebSocket-Key": ws_key,
-            "Sec-WebSocket-Extensions": "permessage-deflate; client_max_window_bits",
         }
 
 

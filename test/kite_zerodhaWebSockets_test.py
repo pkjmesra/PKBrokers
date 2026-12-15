@@ -38,6 +38,34 @@ class TestWebSocketSubscriptions(unittest.TestCase):
         self.assertEqual(query["enctoken"], ["token+with/special="])
         self.assertEqual(query["user_id"], ["AB12345"])
 
+    def test_websocket_library_owns_protocol_handshake_headers(self):
+        client = ZerodhaWebSocketClient(
+            enctoken="valid-enctoken",
+            user_id="AB12345",
+            token_batches=[],
+        )
+        process = WebSocketProcess(
+            enctoken="valid-enctoken",
+            user_id="AB12345",
+            api_key="kitefront",
+            token_batch=[],
+            websocket_index=0,
+            data_queue=None,
+            stop_event=threading.Event(),
+        )
+        protocol_headers = {
+            "host",
+            "connection",
+            "upgrade",
+            "sec-websocket-key",
+            "sec-websocket-version",
+            "sec-websocket-extensions",
+        }
+
+        for headers in (client._build_headers(), process._build_headers()):
+            self.assertTrue(protocol_headers.isdisjoint(key.lower() for key in headers))
+            self.assertEqual(headers["Origin"], "https://kite.zerodha.com")
+
     def test_client_deduplicates_and_splits_tokens_to_connection_limit(self):
         tokens = list(range(6000)) + [0]
         client = ZerodhaWebSocketClient(
