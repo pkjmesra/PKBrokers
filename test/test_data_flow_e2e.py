@@ -18,6 +18,7 @@ import pickle
 import tempfile
 import json
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import Mock, patch, MagicMock
 import pytest
 
@@ -119,6 +120,47 @@ class TestPKTickBotDataFlow:
         urls = [call.args[0] for call in mock_get.call_args_list]
         assert "/actions-data-download/actions-data-download/stock_data_" in urls[0]
         assert "/actions-data-download/results/Data/stock_data_" in urls[1]
+
+    @patch("pkbrokers.bot.dataSharingManager.requests.get")
+    def test_intraday_download_uses_only_intraday_fallbacks(self, mock_get):
+        from pkbrokers.bot.dataSharingManager import DataSharingManager
+
+        mock_get.return_value.status_code = 404
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_mgr = DataSharingManager(data_dir=tmpdir)
+            success, path, stale_seconds = data_mgr.download_from_github(
+                file_type="intraday", validate_freshness=False
+            )
+
+        assert (success, path, stale_seconds) == (False, None, 0)
+        urls = [call.args[0] for call in mock_get.call_args_list]
+        assert any(url.endswith("/intraday_1m_candles.pkl") for url in urls)
+        assert not any(url.endswith("/daily_candles.pkl") for url in urls)
+
+    @patch("pkbrokers.bot.dataSharingManager.requests.get")
+    def test_invalid_remote_pickle_does_not_replace_existing_cache(self, mock_get):
+        from pkbrokers.bot.dataSharingManager import DataSharingManager
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_mgr = DataSharingManager(data_dir=tmpdir)
+            existing_path = data_mgr.get_daily_pkl_path()
+            with open(existing_path, "wb") as file:
+                pickle.dump({"RELIANCE": "valid cached value"}, file)
+
+            invalid_response = MagicMock(status_code=200, content=b"x" * 1200)
+            missing_response = MagicMock(status_code=404, content=b"")
+            mock_get.side_effect = lambda *args, **kwargs: (
+                invalid_response if mock_get.call_count == 1 else missing_response
+            )
+
+            success, path, _ = data_mgr.download_from_github(
+                file_type="daily", validate_freshness=False
+            )
+
+            assert not success
+            assert path is None
+            with open(existing_path, "rb") as file:
+                assert pickle.load(file) == {"RELIANCE": "valid cached value"}
     
     def test_should_commit_market_close(self):
         """Test that should_commit returns True near market close."""
@@ -265,6 +307,157 @@ class TestHistoricalDataMerge:
             
             # Function should not crash
             assert isinstance(success, bool)
+
+    def test_intraday_export_retains_prior_rows_and_updates_current_candle(self):
+        import pandas as pd
+        import pytz
+        from pkbrokers.bot.dataSharingManager import DataSharingManager
+        from pkbrokers.kite.inMemoryCandleStore import InMemoryCandleStore
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_mgr = DataSharingManager(data_dir=tmpdir)
+            path = data_mgr.get_intraday_pkl_path()
+            prior_time = datetime.now(pytz.timezone("Asia/Kolkata")) - timedelta(days=1)
+            prior = {
+                "RELIANCE": pd.DataFrame(
+                    {"Open": [90], "High": [95], "Low": [89], "Close": [94], "Volume": [100]},
+                    index=[prior_time],
+                )
+            }
+            with open(path, "wb") as file:
+                pickle.dump(prior, file)
+
+            InMemoryCandleStore._instance = None
+            store = InMemoryCandleStore(auto_persist=False, load_existing=False)
+            store.register_instrument(256265, "RELIANCE")
+            current_time = datetime.now(pytz.timezone("Asia/Kolkata")).replace(second=10, microsecond=0)
+            store.process_tick({
+                "instrument_token": 256265,
+                "trading_symbol": "RELIANCE",
+                "last_price": 101.0,
+                "day_volume": 25,
+                "exchange_timestamp": current_time.timestamp(),
+            })
+
+            success, exported_path, _ = data_mgr.export_intraday_candles_to_pkl(store)
+
+            assert success
+            with open(exported_path, "rb") as file:
+                exported = pickle.load(file)
+            assert len(exported["RELIANCE"]) == 2
+            assert exported["RELIANCE"].iloc[-1]["Close"] == 101.0
+            assert exported["RELIANCE"].iloc[0]["Close"] == 94.0
+            InMemoryCandleStore._instance = None
+
+    def test_3001_instruments_at_10_ticks_per_minute_update_json_and_candles(self, monkeypatch):
+        import pandas as pd
+        import pytz
+        from PKDevTools.classes.PKDateUtilities import PKDateUtilities
+        from pkbrokers.bot.dataSharingManager import DataSharingManager
+        from pkbrokers.kite.inMemoryCandleStore import InMemoryCandleStore
+        from pkbrokers.kite.kiteTokenWatcher import JSONFileWriter
+
+        instrument_count = 3001
+        ticks_per_minute = 10
+        timezone = pytz.timezone("Asia/Kolkata")
+        today = datetime.now(timezone).date()
+        market_time = timezone.localize(
+            datetime.combine(today, datetime.min.time().replace(hour=10))
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            monkeypatch.chdir(tmpdir)
+            data_mgr = DataSharingManager(data_dir=tmpdir)
+            prior_time = market_time - timedelta(days=1)
+            historical = {
+                f"STOCK{index:04d}": pd.DataFrame(
+                    {"Open": [90], "High": [95], "Low": [89], "Close": [94], "Volume": [100]},
+                    index=[prior_time],
+                )
+                for index in range(instrument_count)
+            }
+            with open(data_mgr.get_intraday_pkl_path(), "wb") as file:
+                pickle.dump(historical, file)
+
+            InMemoryCandleStore._instance = None
+            store = InMemoryCandleStore(auto_persist=False, load_existing=False)
+            writer = JSONFileWriter(os.path.join(tmpdir, "ticks.json"), max_queue_size=2000)
+            instruments = {}
+            for index in range(instrument_count):
+                token = 100000 + index
+                symbol = f"STOCK{index:04d}"
+                store.register_instrument(token, symbol)
+                instruments[token] = SimpleNamespace(tradingsymbol=symbol)
+            writer.start(kite_instruments=instruments)
+
+            try:
+                processed = 0
+                for tick_index in range(ticks_per_minute):
+                    tick_time = market_time + timedelta(seconds=tick_index * 6)
+                    for index in range(instrument_count):
+                        token = 100000 + index
+                        symbol = f"STOCK{index:04d}"
+                        price = 100.0 + tick_index
+                        tick = {
+                            "instrument_token": token,
+                            "trading_symbol": symbol,
+                            "last_price": price,
+                            "day_volume": (tick_index + 1) * 100,
+                            "exchange_timestamp": tick_time.timestamp(),
+                            "open_price": 100.0,
+                            "high_price": price + 1.0,
+                            "low_price": 99.0,
+                        }
+                        assert store.process_tick(tick)
+                        assert writer.add_tick({
+                            **tick,
+                            "timestamp": tick_time.isoformat(),
+                            "depth": {"bid": [], "ask": []},
+                        })
+                        processed += 1
+            finally:
+                writer.stop()
+
+            assert processed == instrument_count * ticks_per_minute
+            assert store.get_stats()["ticks_processed"] == processed
+
+            with open(os.path.join(tmpdir, "ticks.json"), "r") as file:
+                ticks = json.load(file)
+            assert len(ticks) == instrument_count
+            assert ticks["100000"]["tick_count"] == ticks_per_minute
+            latest = ticks["100000"]["ohlcv"]
+            assert latest["open"] == 100.0
+            assert latest["high"] == 110.0
+            assert latest["low"] == 99.0
+            assert latest["close"] == 109.0
+            assert latest["volume"] == 1000
+
+            with patch.object(PKDateUtilities, "tradingDate", return_value=today):
+                daily_ok, daily_path = data_mgr.export_daily_candles_to_pkl(
+                    store, merge_with_historical=False
+                )
+            intraday_ok, intraday_path, _ = data_mgr.export_intraday_candles_to_pkl(store)
+
+            assert daily_ok and intraday_ok
+            with open(daily_path, "rb") as file:
+                daily = pickle.load(file)
+            with open(intraday_path, "rb") as file:
+                intraday = pickle.load(file)
+            assert len(daily) == instrument_count
+            daily_row = daily["STOCK0000"].iloc[-1]
+            assert daily_row["Open"] == 100.0
+            assert daily_row["High"] == 110.0
+            assert daily_row["Low"] == 99.0
+            assert daily_row["Close"] == 109.0
+            assert daily_row["Volume"] == 1000
+            assert len(intraday) == instrument_count
+            assert len(intraday["STOCK0000"]) == 2
+            assert intraday["STOCK0000"].iloc[-1]["Close"] == 109.0
+            assert intraday["STOCK0000"].iloc[-1]["Open"] == 100.0
+            assert intraday["STOCK0000"].iloc[-1]["High"] == 109.0
+            assert intraday["STOCK0000"].iloc[-1]["Low"] == 100.0
+            assert intraday["STOCK0000"].iloc[-1]["Volume"] == 1000
+            InMemoryCandleStore._instance = None
 
 
 class TestCommitPklFiles:

@@ -1262,8 +1262,8 @@ def orchestrate():
             logger.warning("⚠️ No running instance or no data received, will try GitHub fallback")
             
             # Try GitHub fallback
-            success_daily, daily_path = data_mgr.download_from_github(file_type="daily")
-            success_intraday, intraday_path = data_mgr.download_from_github(file_type="intraday")
+            success_daily, daily_path, _ = data_mgr.download_from_github(file_type="daily")
+            success_intraday, intraday_path, _ = data_mgr.download_from_github(file_type="intraday")
             
             # After downloading or loading pkl files, validate them
             if success_daily and daily_path and os.path.exists(daily_path):

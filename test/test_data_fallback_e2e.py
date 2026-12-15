@@ -32,53 +32,41 @@ class TestDataFallbackE2E(unittest.TestCase):
         if os.path.exists(self.temp_dir):
             shutil.rmtree(self.temp_dir)
 
-    def test_download_from_github_finds_pkl_file(self):
-        """Test that download_from_github can find and download pkl files from GitHub."""
+    @patch("pkbrokers.bot.dataSharingManager.requests.get")
+    def test_download_from_github_finds_pkl_file(self, mock_get):
+        """Test GitHub fallback download and validation without external network access."""
+        import pandas as pd
         from pkbrokers.bot.dataSharingManager import DataSharingManager
-        
+
+        sample_data = {
+            "RELIANCE": pd.DataFrame(
+                {
+                    "Open": range(100),
+                    "High": range(1, 101),
+                    "Low": range(100),
+                    "Close": range(1, 101),
+                    "Volume": range(100, 200),
+                },
+                index=pd.date_range("2025-01-01", periods=100),
+            )
+        }
+        response = MagicMock(status_code=200, content=pickle.dumps(sample_data))
+        mock_get.return_value = response
         data_mgr = DataSharingManager(data_dir=self.temp_dir)
-        
-        # Try to download daily pkl - this hits the real GitHub
-        success, file_path = data_mgr.download_from_github(
+
+        success, file_path, stale_seconds = data_mgr.download_from_github(
             file_type="daily", 
             validate_freshness=False
         )
-        
-        # We should either succeed or fail gracefully
-        if success:
-            self.assertIsNotNone(file_path)
-            self.assertTrue(os.path.exists(file_path))
-            
-            # Verify it's a valid pkl file
-            with open(file_path, 'rb') as f:
-                data = pickle.load(f)
-            
-            self.assertIsInstance(data, dict)
-            self.assertGreater(len(data), 0, "Pkl file should contain stock data")
-            
-            # Check that data has expected structure
-            first_symbol = list(data.keys())[0]
-            first_data = data[first_symbol]
-            
-            # Should be a DataFrame or dict with OHLCV data
-            if hasattr(first_data, 'columns'):
-                columns = list(first_data.columns)
-            elif isinstance(first_data, dict) and 'columns' in first_data:
-                columns = first_data['columns']
-            else:
-                columns = []
-            
-            # Verify OHLCV columns exist (case-insensitive check)
-            columns_lower = [c.lower() for c in columns]
-            self.assertTrue(
-                any('open' in c for c in columns_lower) or 
-                any('close' in c for c in columns_lower),
-                f"Expected OHLCV columns, got: {columns}"
-            )
-            
-            print(f"✅ Successfully downloaded pkl with {len(data)} instruments")
-        else:
-            print("⚠️ Could not download pkl from GitHub (may be network issue)")
+
+        self.assertTrue(success)
+        self.assertEqual(stale_seconds, 0)
+        self.assertTrue(os.path.exists(file_path))
+        with open(file_path, 'rb') as f:
+            data = pickle.load(f)
+        self.assertEqual(list(data), ["RELIANCE"])
+        self.assertTrue({"Open", "High", "Low", "Close", "Volume"}.issubset(data["RELIANCE"].columns))
+        self.assertTrue(mock_get.called)
 
     def test_url_patterns_cover_known_locations(self):
         """Test that URL patterns cover known pkl file locations."""
@@ -231,35 +219,46 @@ class TestDataFallbackE2E(unittest.TestCase):
         
         print(f"✅ Loaded {loaded} instruments into candle store")
 
-    def test_full_fallback_flow(self):
-        """Test the complete fallback flow from download to load."""
+    @patch("pkbrokers.bot.dataSharingManager.requests.get")
+    def test_full_fallback_flow(self, mock_get):
+        """Test the complete mocked fallback flow from download to candle loading."""
+        import pandas as pd
         from pkbrokers.bot.dataSharingManager import DataSharingManager
         from pkbrokers.kite.inMemoryCandleStore import InMemoryCandleStore
         
+        sample_data = {
+            "RELIANCE": pd.DataFrame(
+                {
+                    "Open": range(100),
+                    "High": range(1, 101),
+                    "Low": range(100),
+                    "Close": range(1, 101),
+                    "Volume": range(100, 200),
+                },
+                index=pd.date_range("2025-01-01", periods=100),
+            )
+        }
+        mock_get.return_value = MagicMock(
+            status_code=200,
+            content=pickle.dumps(sample_data),
+        )
         data_mgr = DataSharingManager(data_dir=self.temp_dir)
         candle_store = InMemoryCandleStore()
         
         # Step 1: Download from GitHub
-        success, pkl_path = data_mgr.download_from_github(
+        success, pkl_path, stale_seconds = data_mgr.download_from_github(
             file_type="daily",
             validate_freshness=False
         )
         
-        if success:
-            # Step 2: Load into candle store
-            loaded = data_mgr.load_pkl_into_candle_store(pkl_path, candle_store, interval='day')
-            
-            self.assertGreater(loaded, 0, "Should have loaded some instruments")
-            
-            # Step 3: Verify data is accessible
-            self.assertGreater(
-                len(candle_store.instruments), 0,
-                "Candle store should have instruments after loading"
-            )
-            
-            print(f"✅ Full fallback flow: Downloaded and loaded {loaded} instruments")
-        else:
-            print("⚠️ Could not download from GitHub (network issue), skipping full flow test")
+        self.assertTrue(success)
+        self.assertEqual(stale_seconds, 0)
+        loaded = data_mgr.load_pkl_into_candle_store(pkl_path, candle_store, interval='day')
+        self.assertGreater(loaded, 0, "Should have loaded some instruments")
+        self.assertGreater(
+            len(candle_store.instruments), 0,
+            "Candle store should have instruments after loading"
+        )
 
     def test_market_hours_detection(self):
         """Test market hours detection for commit timing."""

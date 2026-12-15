@@ -674,7 +674,7 @@ When the workflow runs, it can leverage previously saved pkl files from:
 The `DataSharingManager` class in `pkbrokers/bot/dataSharingManager.py` handles this:
 
 ```python
-def download_from_github(self, file_type: str = "daily") -> Tuple[bool, Optional[str]]:
+def download_from_github(self, file_type: str = "daily") -> Tuple[bool, Optional[str], int]:
     """
     Download pkl file from GitHub actions-data-download branch.
     Searches multiple locations and date formats:
@@ -708,7 +708,7 @@ def export_daily_candles_to_pkl(self, candle_store, merge_with_historical: bool 
     Merges with historical data from GitHub to create complete ~35MB+ pkl files.
     """
     # 1. Download existing historical pkl from GitHub
-    success, historical_path = self.download_from_github(file_type="daily")
+    success, historical_path, stale_seconds = self.download_from_github(file_type="daily")
     
     if success:
         with open(historical_path, 'rb') as f:

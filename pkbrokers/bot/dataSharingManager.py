@@ -40,6 +40,7 @@ import logging
 import os
 import pickle
 import shutil
+import tempfile
 import zipfile
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
@@ -52,6 +53,7 @@ from PKDevTools.classes.SimplePickler import SimplePickler
 
 # Maximum rows to keep for daily stock data (approximately 1 year of trading data)
 MAX_DAILY_ROWS = 251
+MAX_INTRADAY_ROWS = 390
 
 # Constants
 KOLKATA_TZ = pytz.timezone("Asia/Kolkata")
@@ -489,8 +491,14 @@ class DataSharingManager:
                         f"{PKSCREENER_RAW_BASE}/{ACTIONS_DATA_BRANCH}/results/Data/{date_file}"
                     )
             
-            # Also try generic names without date
-            for generic_name in [f"{file_prefix}.pkl", "daily_candles.pkl", "intraday_1m_candles.pkl"]:
+            # Keep daily and intraday fallbacks separate so one interval can
+            # never be mistaken for the other.
+            generic_names = (
+                ("stock_data.pkl", "daily_candles.pkl")
+                if file_type == "daily"
+                else ("intraday_stock_data.pkl", "intraday_1m_candles.pkl")
+            )
+            for generic_name in generic_names:
                 urls_to_try.append(f"{PKSCREENER_RAW_BASE}/{ACTIONS_DATA_BRANCH}/actions-data-download/{generic_name}")
                 urls_to_try.append(f"{PKSCREENER_RAW_BASE}/{ACTIONS_DATA_BRANCH}/results/Data/{generic_name}")
             
@@ -501,15 +509,23 @@ class DataSharingManager:
                     response = requests.get(url, timeout=MAX_NETWORK_TIMEOUT)
                     
                     if response.status_code == 200 and len(response.content) > 1000:
-                        # Ensure we got actual pkl content, not an error page
-                        with open(output_path, 'wb') as f:
-                            f.write(response.content)
-                        
-                        # Verify it's a valid pkl file
+                        temp_path = None
                         try:
-                            with open(output_path, 'rb') as f:
+                            with tempfile.NamedTemporaryFile(
+                                mode='wb',
+                                dir=self.data_dir,
+                                prefix='.pkl-download-',
+                                suffix='.tmp',
+                                delete=False,
+                            ) as temp_file:
+                                temp_path = temp_file.name
+                                temp_file.write(response.content)
+
+                            with open(temp_path, 'rb') as f:
                                 data = pickle.load(f)
-                            if data and len(data) > 0:
+                            if isinstance(data, dict) and data:
+                                os.replace(temp_path, output_path)
+                                temp_path = None
                                 self.logger.info(f"Downloaded {file_type} pkl from GitHub: {url} ({len(data)} instruments)")
                                 
                                 # Validate freshness and refresh if needed
@@ -540,9 +556,13 @@ class DataSharingManager:
                                             self.trigger_history_download_workflow(missing_days)
                                 
                                 return True, output_path, stale_seconds
-                        except (pickle.UnpicklingError, EOFError) as e:
+                            self.logger.debug(f"Invalid pkl data shape from {url}")
+                        except (OSError, pickle.UnpicklingError, EOFError, ValueError, TypeError, AttributeError, ImportError) as e:
                             self.logger.debug(f"Invalid pkl file from {url}: {e}")
                             continue
+                        finally:
+                            if temp_path and os.path.exists(temp_path):
+                                os.unlink(temp_path)
                         
                 except requests.RequestException as e:
                     self.logger.debug(f"Failed to download from {url}: {e}")
@@ -711,9 +731,10 @@ class DataSharingManager:
                     if stock_datetime is None:
                         continue
                     
-                    # Ensure timezone-aware (assume IST if naive)
-                    # if hasattr(stock_datetime, 'tzinfo') and stock_datetime.tzinfo is None:
-                    #     stock_datetime = pytz.timezone('Asia/Kolkata').localize(stock_datetime)
+                    if stock_datetime.tzinfo is None:
+                        stock_datetime = KOLKATA_TZ.localize(stock_datetime)
+                    else:
+                        stock_datetime = stock_datetime.astimezone(KOLKATA_TZ)
                     
                     # Get date and time
                     stock_date = stock_datetime.date()
@@ -1448,6 +1469,57 @@ class DataSharingManager:
             latest_date = None
             output_path = self.get_intraday_pkl_path()
             data = {}
+
+            if os.path.exists(output_path):
+                try:
+                    with open(output_path, 'rb') as f:
+                        historical_data = pickle.load(f)
+                    if isinstance(historical_data, dict):
+                        data.update(historical_data)
+                    else:
+                        self.logger.warning("Previous intraday pkl has an invalid data shape; replacing with available candles")
+                except (OSError, EOFError, pickle.UnpicklingError, AttributeError, ImportError, ValueError, TypeError) as e:
+                    self.logger.warning(f"Could not load previous intraday pkl; exporting available candles only: {e}")
+
+            def normalize_intraday_frame(frame):
+                if isinstance(frame, dict) and 'data' in frame and 'columns' in frame:
+                    frame = pd.DataFrame(
+                        frame['data'],
+                        columns=frame['columns'],
+                        index=frame.get('index'),
+                    )
+                if not isinstance(frame, pd.DataFrame):
+                    return None
+
+                frame = frame.copy()
+                frame.index = pd.to_datetime(frame.index)
+                if frame.index.tz is None:
+                    frame.index = frame.index.tz_localize(KOLKATA_TZ)
+                else:
+                    frame.index = frame.index.tz_convert(KOLKATA_TZ)
+                column_names = {
+                    str(column).lower(): column
+                    for column in frame.columns
+                }
+                frame.rename(
+                    columns={
+                        column_names[name]: name.title()
+                        for name in ('open', 'high', 'low', 'close', 'volume')
+                        if name in column_names
+                    },
+                    inplace=True,
+                )
+                return frame
+
+            # Keep one full session so early-session scans retain prior candles
+            # without producing an oversized GitHub Actions data file.
+            for symbol, frame in list(data.items()):
+                normalized = normalize_intraday_frame(frame)
+                if normalized is not None:
+                    data[symbol] = normalized.tail(MAX_INTRADAY_ROWS)
+                else:
+                    data.pop(symbol)
+
             with candle_store.lock:
                 for token, instrument in candle_store.instruments.items():
                     symbol = candle_store.instrument_symbols.get(token, str(token))
@@ -1479,11 +1551,19 @@ class DataSharingManager:
                     if rows:
                         df = pd.DataFrame(rows)
                         df.set_index('Date', inplace=True)
-                        data[symbol] = df
+                        previous = data.get(symbol)
+                        if previous is not None:
+                            previous = normalize_intraday_frame(previous)
+                        if previous is not None:
+                            df = pd.concat([previous, df])
+                            df = df[~df.index.duplicated(keep='last')]
+                            df.sort_index(inplace=True)
+                        data[symbol] = df.tail(MAX_INTRADAY_ROWS)
             
             if data:
-                with open(output_path, 'wb') as f:
-                    pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
+                if not self.pickler.atomic_dump(data, output_path):
+                    self.logger.error("Failed to atomically write intraday pkl")
+                    return False, None, latest_date
                 
                 file_size = os.path.getsize(output_path) / (1024 * 1024)  # MB
                 self.logger.info(f"Exported {len(data)} intraday instruments to {output_path} ({file_size:.2f} MB), latest: {latest_date}")

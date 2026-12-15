@@ -491,8 +491,8 @@ def pkkite():
                 
                 # Try GitHub fallback
                 default_logger().warning("⚠️ Trying GitHub fallback for pkl files...")
-                success_daily, _ = data_mgr.download_from_github(file_type="daily")
-                success_intraday, _ = data_mgr.download_from_github(file_type="intraday")
+                success_daily, _, _ = data_mgr.download_from_github(file_type="daily")
+                success_intraday, _, _ = data_mgr.download_from_github(file_type="intraday")
                 
                 if success_daily or success_intraday:
                     default_logger().info("Downloaded data from GitHub actions-data-download branch")
