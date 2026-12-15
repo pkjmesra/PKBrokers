@@ -468,7 +468,7 @@ jobs:
         print(json.dumps({
             "ref": "main",
             "inputs": {
-                "logLevel": int(os.environ["SELF_TRIGGER_LOG_LEVEL"]),
+                "logLevel": os.environ["SELF_TRIGGER_LOG_LEVEL"],
                 "triggered_by": f"self_trigger_after_{os.environ['WORKFLOW_RUN_ID']}",
             },
         }))
