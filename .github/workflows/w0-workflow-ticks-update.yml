@@ -450,3 +450,34 @@ jobs:
       run: |
         echo "Cleaning up .env.dev file"
         rm -f .env.dev user_session.session pkbrokers/kite/examples/user_session.session
+
+    - name: Self-trigger for market-hours continuity
+      if: always() && steps.market-hours.outputs.active == 'true' && github.ref == 'refs/heads/main'
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        SELF_TRIGGER_LOG_LEVEL: ${{ env.PKDevTools_Default_Log_Level }}
+        WORKFLOW_RUN_ID: ${{ github.run_id }}
+      run: |
+        set -euo pipefail
+        echo "Dispatching the next market-hours tick capture run..."
+        payload=$(python3 - <<'PY'
+        import json
+        import os
+
+        print(json.dumps({
+            "ref": "main",
+            "inputs": {
+                "logLevel": int(os.environ["SELF_TRIGGER_LOG_LEVEL"]),
+                "triggered_by": f"self_trigger_after_{os.environ['WORKFLOW_RUN_ID']}",
+            },
+        }))
+        PY
+        )
+        curl --fail-with-body --silent --show-error \
+          -X POST \
+          -H "Accept: application/vnd.github+json" \
+          -H "Authorization: Bearer $GH_TOKEN" \
+          -H "X-GitHub-Api-Version: 2022-11-28" \
+          "https://api.github.com/repos/${{ github.repository }}/actions/workflows/w0-workflow-ticks-update.yml/dispatches" \
+          --data "$payload"
+        echo "✅ Next market-hours tick capture run dispatched"
