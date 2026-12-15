@@ -66,7 +66,7 @@ class TestWebSocketSubscriptions(unittest.TestCase):
             self.assertTrue(protocol_headers.isdisjoint(key.lower() for key in headers))
             self.assertEqual(headers["Origin"], "https://kite.zerodha.com")
 
-    def test_client_deduplicates_and_splits_tokens_to_connection_limit(self):
+    def test_client_deduplicates_and_splits_tokens_into_500_token_batches(self):
         tokens = list(range(6000)) + [0]
         client = ZerodhaWebSocketClient(
             enctoken="valid-enctoken",
@@ -74,16 +74,33 @@ class TestWebSocketSubscriptions(unittest.TestCase):
             token_batches=[tokens],
         )
 
-        self.assertEqual([len(batch) for batch in client.token_batches], [3000, 3000])
+        self.assertEqual([len(batch) for batch in client.token_batches], [500] * 12)
         self.assertEqual(len({token for batch in client.token_batches for token in batch}), 6000)
 
-    def test_client_rejects_more_than_three_connection_batches(self):
-        with self.assertRaisesRegex(ValueError, "three-connection limit"):
-            ZerodhaWebSocketClient(
-                enctoken="valid-enctoken",
-                user_id="AB12345",
-                token_batches=[list(range(9001))],
-            )
+    @patch("PKDevTools.classes.Environment.PKEnvironment")
+    def test_start_creates_one_process_for_every_batch_over_3000_instruments(
+        self, mock_environment
+    ):
+        mock_environment.return_value.KTOKEN = "valid-enctoken"
+        client = ZerodhaWebSocketClient(
+            enctoken="valid-enctoken",
+            user_id="AB12345",
+            token_batches=[list(range(3001))],
+        )
+        client.mp_context = MagicMock()
+        client._monitor_processes = MagicMock()
+
+        client.start()
+
+        process_calls = client.mp_context.Process.call_args_list
+        self.assertEqual(len(process_calls), 7)
+        process_batches = [call.kwargs["args"][0][3] for call in process_calls]
+        self.assertEqual([len(batch) for batch in process_batches], [500] * 6 + [1])
+        self.assertEqual(
+            {token for batch in process_batches for token in batch},
+            set(range(3001)),
+        )
+        self.assertEqual(client.mp_context.Process.return_value.start.call_count, 7)
 
     @patch("pkbrokers.kite.examples.externals.kite_auth")
     @patch("PKDevTools.classes.Environment.PKEnvironment")

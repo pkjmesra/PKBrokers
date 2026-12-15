@@ -23,7 +23,7 @@ This directory contains comprehensive unit tests for the three main classes in t
 
 ### 3. KiteTokenWatcher Tests (`TestKiteTokenWatcher`)
 - **Initialization**: Tests watcher setup with token batches and shared statistics
-- **Token Batching**: Tests splitting large token lists into optimal batch sizes
+- **Token Batching**: Tests splitting token lists into 500-instrument Kitefront WebSocket batches and spawning a process per batch
 - **Event Handling**: Tests WebSocket stop events and stop queue management
 - **Database Configuration**: Tests database instance creation based on environment settings
 - **Tick Processing**: Tests batch processing and ensuring single tick per instrument

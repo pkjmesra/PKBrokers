@@ -67,7 +67,10 @@ from PKDevTools.classes.PKDateUtilities import PKDateUtilities
 from PKDevTools.classes.SimplePickler import SimplePickler
 
 from pkbrokers.kite.instruments import KiteInstruments
-from pkbrokers.kite.zerodhaWebSocketClient import ZerodhaWebSocketClient
+from pkbrokers.kite.zerodhaWebSocketClient import (
+    OPTIMAL_TOKEN_BATCH_SIZE,
+    ZerodhaWebSocketClient,
+)
 from pkbrokers.kite.tickSaver import TickSaver
 from pkbrokers.kite.inMemoryCandleStore import get_candle_store
 
@@ -76,8 +79,6 @@ try:
 except ImportError:
     fcntl = None
 
-# Optimal batch size depends on your tick frequency
-OPTIMAL_TOKEN_BATCH_SIZE = 3000  # Kite supports up to 3000 instruments per connection
 JSON_WRITER_BATCH_SIZE = 1000  # batch size for processing ticks
 BATCH_SIZE = 500          # process 500 ticks before flushing
 BATCH_INTERVAL = 1.0      # or every second

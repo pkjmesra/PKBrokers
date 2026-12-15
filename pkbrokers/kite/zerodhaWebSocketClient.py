@@ -68,7 +68,7 @@ STALE_THRESHOLD_SECONDS = 300
 FULL_RESTART_STALE_THRESHOLD = 600
 NETWORK_WAIT_TIME = 5
 GENERAL_WAIT_TIME = 1
-OPTIMAL_TOKEN_BATCH_SIZE = 3000     # Zerodha allows max 3000 instruments in one batch: https://kite.trade/docs/connect/v3/websocket/
+OPTIMAL_TOKEN_BATCH_SIZE = 500  # Kite web sockets reject subscriptions above 500 instruments.
 
 # At module level in zerodhaWebSocketClient.py
 def _global_token_refresh_callback(refresh_lock, shared_token, current_token):
@@ -562,11 +562,6 @@ class ZerodhaWebSocketClient:
             tokens[i : i + OPTIMAL_TOKEN_BATCH_SIZE]
             for i in range(0, len(tokens), OPTIMAL_TOKEN_BATCH_SIZE)
         ]
-        if len(self.token_batches) > 3:
-            raise ValueError(
-                "NSE EQ subscription exceeds Kite's three-connection limit "
-                f"({len(tokens)} instruments)."
-            )
         self.ws_processes = []
         self._stop_requested = False
         self.token_refresh_callback = _global_token_refresh_callback
@@ -864,25 +859,21 @@ class ZerodhaWebSocketClient:
             self._build_tokens()
         if not self.token_batches:
             raise RuntimeError("No NSE EQ instruments available for WebSocket subscription")
-        if len(self.token_batches) > 3:
-            raise ValueError(
-                "NSE EQ subscription exceeds Kite's three-connection limit "
-                f"({sum(len(batch) for batch in self.token_batches)} instruments)."
-            )
-
         num_batches = len(self.token_batches)
         total_instruments = sum(len(batch) for batch in self.token_batches)
-        self.logger.debug(f"Starting {num_batches} processes for {total_instruments} instruments")
+        self.logger.info(
+            f"Starting {num_batches} WebSocket processes for {total_instruments} "
+            f"instruments (maximum {OPTIMAL_TOKEN_BATCH_SIZE} per socket)"
+        )
 
 
 
         # Prepare arguments for each batch - one process per batch
-        # Each batch is already limited to OPTIMAL_TOKEN_BATCH_SIZE (3000) instruments
-        # We need one WebSocket connection per batch (Zerodha limit)
+        # Each Kitefront WebSocket gets its own process and at most 500 instruments.
         process_args = []
         for i in range(num_batches):
             token_batch = self.token_batches[i]
-            self.logger.debug(f"Batch {i}: {len(token_batch)} instruments")
+            self.logger.info(f"WebSocket batch {i}: {len(token_batch)} instruments")
             
             base_args = (
                 self.enctoken,

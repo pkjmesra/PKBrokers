@@ -523,7 +523,7 @@ class TestKiteTokenWatcher:
         with patch('pkbrokers.kite.kiteTokenWatcher.get_candle_store'):
             watcher = KiteTokenWatcher(tokens=tokens)
         
-        assert len(watcher.token_batches) == 1
+        assert [len(batch) for batch in watcher.token_batches] == [500, 500]
         total_tokens = sum(len(batch) for batch in watcher.token_batches)
         assert total_tokens == 1000
 
@@ -606,15 +606,14 @@ class TestIntegration:
         assert '256265' in written_data
         assert written_data['256265']['trading_symbol'] == 'NIFTY50'
 
-    def test_tokens_fit_single_connection_batch(self):
-        """Test a token list within the per-connection subscription limit."""
+    def test_tokens_split_into_per_socket_batches(self):
+        """Test tokens are split at the Kitefront per-socket limit."""
         tokens = list(range(1, 1501))
         
         with patch('pkbrokers.kite.kiteTokenWatcher.get_candle_store'):
             watcher = KiteTokenWatcher(tokens=tokens)
         
-        assert len(watcher.token_batches) == 1
-        assert len(watcher.token_batches[0]) == 1500
+        assert [len(batch) for batch in watcher.token_batches] == [500, 500, 500]
 
 
 if __name__ == '__main__':

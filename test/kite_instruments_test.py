@@ -184,12 +184,14 @@ class TestKiteInstruments(unittest.TestCase):
                 selected_tokens.append(instrument.instrument_token)
 
         self.assertEqual(len(selected_tokens), 500)
-        self.assertLessEqual(
-            (len(selected_tokens) + 2999) // 3000,
-            3,
+        client = ZerodhaWebSocketClient(
+            enctoken="valid-enctoken",
+            user_id="AB12345",
+            token_batches=[selected_tokens],
         )
+        self.assertEqual([len(batch) for batch in client.token_batches], [500])
 
-    def test_symbol_lookup_fallback_overflow_is_rejected_explicitly(self):
+    def test_symbol_lookup_fallback_splits_all_instruments_across_process_batches(self):
         self.instruments._get_nse_trading_symbols = MagicMock(return_value=[])
         tokens = []
         for index in range(10334):
@@ -213,14 +215,16 @@ class TestKiteInstruments(unittest.TestCase):
                 tokens.append(instrument.instrument_token)
 
         self.assertEqual(len(tokens), 10334)
-        with self.assertRaisesRegex(
-            ValueError, r"three-connection limit \(10334 instruments\)"
-        ):
-            ZerodhaWebSocketClient(
-                enctoken="valid-enctoken",
-                user_id="AB12345",
-                token_batches=[tokens],
-            )
+        client = ZerodhaWebSocketClient(
+            enctoken="valid-enctoken",
+            user_id="AB12345",
+            token_batches=[tokens],
+        )
+        self.assertEqual([len(batch) for batch in client.token_batches], [500] * 20 + [334])
+        self.assertEqual(
+            {token for batch in client.token_batches for token in batch},
+            set(tokens),
+        )
 
     def test_store_instruments(self):
         """Test instrument storage"""
