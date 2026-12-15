@@ -18,7 +18,7 @@ This directory contains comprehensive unit tests for the three main classes in t
 - **Tick Recording**: Tests recording ticks for individual instruments and resetting recovery attempts
 - **Stale Detection**: Tests identifying instruments that haven't received ticks recently
 - **Warning System**: Tests rate-limited warnings during market hours only
-- **Recovery Logic**: Tests recovery triggers based on market hours, holidays, and weekends
+- **Recovery Logic**: Tests market-hour recovery, including a full WebSocket recycle when more than half of subscribed instruments are stale for five minutes
 - **Thread Management**: Tests starting/stopping monitoring threads
 
 ### 3. KiteTokenWatcher Tests (`TestKiteTokenWatcher`)

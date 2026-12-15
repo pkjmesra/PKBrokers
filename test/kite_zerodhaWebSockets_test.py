@@ -142,6 +142,40 @@ class TestWebSocketSubscriptions(unittest.TestCase):
             ],
         )
 
+    def test_subscription_rejects_batches_above_kitefront_limit(self):
+        process = WebSocketProcess(
+            enctoken="valid-enctoken",
+            user_id="AB12345",
+            api_key="kitefront",
+            token_batch=list(range(501)),
+            websocket_index=0,
+            data_queue=None,
+            stop_event=threading.Event(),
+        )
+        process.logger = MagicMock()
+
+        with self.assertRaisesRegex(ValueError, "at most 500"):
+            asyncio.run(process._subscribe_instruments(AsyncMock()))
+
+    def test_unsubscribe_releases_its_current_batch(self):
+        tokens = [101, 202]
+        process = WebSocketProcess(
+            enctoken="valid-enctoken",
+            user_id="AB12345",
+            api_key="kitefront",
+            token_batch=tokens,
+            websocket_index=0,
+            data_queue=None,
+            stop_event=threading.Event(),
+        )
+        websocket = AsyncMock()
+
+        asyncio.run(process._unsubscribe_instruments(websocket))
+
+        websocket.send.assert_awaited_once_with(
+            json.dumps({"a": "unsubscribe", "v": tokens})
+        )
+
     def test_queue_backpressure_does_not_drop_ticks(self):
         tick_queue = queue.Queue(maxsize=1)
         tick_queue.put({"instrument_token": 1})

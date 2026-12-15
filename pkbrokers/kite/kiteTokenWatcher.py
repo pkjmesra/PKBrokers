@@ -94,7 +94,7 @@ OPTIMAL_MAX_QUEUE_SIZE = 32767 if sys.platform.startswith("darwin") else 100000
 JSON_SAVE_INTERVAL = 5
 DATA_QUEUE_LOG_INTERVAL = 60
 STALE_THRESHOLD_SECONDS = 300
-TRIGGER_RECOVERY_STALE_PERCENTAGE_THRESHOLD = 10
+TRIGGER_RECOVERY_STALE_PERCENTAGE_THRESHOLD = 50
 # Add absolute stale count trigger (e.g., 300 instruments)
 TRIGGER_RECOVERY_STALE_ABSOLUTE = 250
 RECOVERY_COOLDOWN_SECONDS = 120  # Don't triggers recovery more than once every 2 minutes
@@ -184,11 +184,15 @@ class TickHealthMonitor:
         
         Args:
             watcher: KiteTokenWatcher instance
-            stale_threshold_seconds: Seconds without ticks before triggering action (default 60)
+            stale_threshold_seconds: Maximum silence per instrument during market hours
         """
         self.watcher = watcher
         self.stale_threshold = stale_threshold_seconds
         self.last_any_tick_time = time.time()
+        self._monitor_started_at = self.last_any_tick_time
+        self._last_market_open_time = None
+        self._last_tick_by_instrument = {}
+        self._tick_lock = threading.Lock()
         self.ticks_received = 0
         self.logger = default_logger()
         self._monitor_thread = None
@@ -247,8 +251,10 @@ class TickHealthMonitor:
     def record_tick(self, instrument_token: int, websocket_index: int = None, batch_index: int = None):
         """Record that a tick was received for an instrument."""
         current_time = time.time()
-        self.last_any_tick_time = current_time
-        self.ticks_received += 1
+        with self._tick_lock:
+            self.last_any_tick_time = current_time
+            self.ticks_received += 1
+            self._last_tick_by_instrument[int(instrument_token)] = current_time
         
         if batch_index is not None:
             client = getattr(self.watcher, "client", None)
@@ -264,6 +270,41 @@ class TickHealthMonitor:
         # Reset recovering flag if it was set
         if self._recovering:
             self._recovering = False
+
+    def _get_stale_instrument_counts(self, current_time: float):
+        """Count subscribed instruments without a processed tick for the threshold."""
+        tokens = {
+            int(token)
+            for batch in getattr(self.watcher, "token_batches", [])
+            for token in batch
+        }
+        if not tokens:
+            return 0, 0
+
+        with self._tick_lock:
+            reference_time = self._last_market_open_time or self._monitor_started_at
+            last_tick_by_instrument = self._last_tick_by_instrument.copy()
+
+        stale_count = sum(
+            current_time
+            - last_tick_by_instrument.get(token, reference_time)
+            > self.stale_threshold
+            for token in tokens
+        )
+        return stale_count, len(tokens)
+
+    def _recover_if_majority_stale(self, current_time: float) -> bool:
+        stale_count, total = self._get_stale_instrument_counts(current_time)
+        if total == 0 or stale_count / total <= TRIGGER_RECOVERY_STALE_PERCENTAGE_THRESHOLD / 100:
+            return False
+
+        self.logger.error(
+            f"More than 50% of subscribed instruments have received no tick for "
+            f"{self.stale_threshold}s: {stale_count}/{total} "
+            f"({stale_count / total:.1%}); recycling all WebSocket processes."
+        )
+        self._trigger_recovery()
+        return True
     
     def _get_total_instruments(self) -> int:
         """Return the number of subscribed instruments, if known."""
@@ -409,18 +450,23 @@ class TickHealthMonitor:
             # Step 3: Force restart of WebSocket client
             if hasattr(self.watcher, 'client') and self.watcher.client:
                 self.logger.warning("Stopping WebSocket client...")
-                self.watcher.client.stop_event.set()
-                
-                # Wait for processes to terminate
-                time.sleep(3)
-                
-                # Force terminate if needed
-                if hasattr(self.watcher.client, 'ws_processes'):
-                    for i, p in enumerate(self.watcher.client.ws_processes):
-                        if p and p.is_alive():
-                            self.logger.warning(f"⚠️ Force terminating process {i}")
-                            p.terminate()
-                            p.join(timeout=3)
+                client = self.watcher.client
+                client.stop_event.set()
+                processes = getattr(client, "ws_processes", [])
+                shutdown_deadline = time.monotonic() + 12
+                for process in processes:
+                    if process and process.is_alive():
+                        process.join(
+                            timeout=max(0, shutdown_deadline - time.monotonic())
+                        )
+
+                for index, process in enumerate(processes):
+                    if process and process.is_alive():
+                        self.logger.warning(
+                            f"⚠️ WebSocket process {index} did not stop gracefully; terminating"
+                        )
+                        process.terminate()
+                        process.join(timeout=3)
             
             # Step 4: Recreate client with same token batches
             if hasattr(self.watcher, 'token_batches') and self.watcher.token_batches:
@@ -450,7 +496,11 @@ class TickHealthMonitor:
                 self.logger.error("🛑 🛑 🛑 🛑 Cannot recover - no token batches available")
             
             # Step 5: Reset tracking
-            self.last_any_tick_time = time.time()
+            now = time.time()
+            with self._tick_lock:
+                self.last_any_tick_time = now
+                self._last_market_open_time = now
+                self._last_tick_by_instrument.clear()
             self._recovery_attempts = 0
             
         except Exception as e:
@@ -500,7 +550,7 @@ class TickHealthMonitor:
             self.logger.error(f"🛑 🛑 🛑 🛑 Token refresh failed: {e}")
 
     def _monitor_loop(self):
-        """Recover from prolonged feed-wide silence during market hours."""
+        """Recover from feed-wide silence or majority instrument staleness during market hours."""
         last_health_check = time.time()
         health_check_interval = HEALTH_CHECK_INTERVAL  # Check every 10 seconds
         last_instrument_count_log = 0
@@ -536,14 +586,30 @@ class TickHealthMonitor:
                     
                     # If market is closed, reset timers and skip checks
                     if is_holiday or is_weekend or not is_market_open:
-                        self.last_any_tick_time = current_time
+                        with self._tick_lock:
+                            self.last_any_tick_time = current_time
+                            self._last_market_open_time = None
+                            self._last_tick_by_instrument.clear()
                         if self._recovering:
                             self._recovering = False
                         time.sleep(health_check_interval)
                         continue
+
+                    # Give every instrument a full stale window from market open
+                    # (or monitor startup) before evaluating feed health.
+                    if self._last_market_open_time is None:
+                        with self._tick_lock:
+                            self._last_market_open_time = current_time
+                            self.last_any_tick_time = current_time
+                            self._last_tick_by_instrument.clear()
+                        time.sleep(health_check_interval)
+                        continue
                     
                     # ========== EXISTING: Check any ticks at all ==========
-                    time_since_last_any_tick = current_time - self.last_any_tick_time
+                    with self._tick_lock:
+                        time_since_last_any_tick = (
+                            current_time - self.last_any_tick_time
+                        )
                     
                     if time_since_last_any_tick > self.stale_threshold:
                         # NO ticks received for any instrument - critical!
@@ -553,6 +619,8 @@ class TickHealthMonitor:
                             f"Dead processes: {dead_processes}"
                         )
                         self._trigger_recovery()
+                    else:
+                        self._recover_if_majority_stale(current_time)
                     # Check for dead WebSocket processes
                     dead_processes = self._get_dead_websocket_processes()
                     if dead_processes and len(dead_processes) == len(self.watcher.client.ws_processes):
@@ -1508,7 +1576,7 @@ class KiteTokenWatcher:
         # Start health monitor after client is initialized
         self.user_id = os.environ.get("KUSER", local_secrets.get("KUSER", ""))
         self.health_monitor = TickHealthMonitor(
-            self, stale_threshold_seconds=STALE_THRESHOLD_SECONDS * 2
+            self, stale_threshold_seconds=STALE_THRESHOLD_SECONDS
         )
         self.health_monitor.start()
         

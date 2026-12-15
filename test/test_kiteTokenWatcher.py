@@ -415,7 +415,29 @@ class TestTickHealthMonitor:
         health_monitor.record_tick(256265, websocket_index=0, batch_index=0)
 
         assert health_monitor.last_any_tick_time > 0
+        assert 256265 in health_monitor._last_tick_by_instrument
         mock_watcher.client.update_batch_tick_time.assert_called_once_with(0)
+
+    def test_majority_stale_check_requires_more_than_half_for_threshold(
+        self, health_monitor, mock_watcher
+    ):
+        mock_watcher.token_batches = [[1, 2, 3, 4]]
+        health_monitor._last_market_open_time = 100
+        health_monitor._last_tick_by_instrument = {
+            1: 94,
+            2: 94,
+            3: 99,
+            4: 99,
+        }
+
+        assert health_monitor._get_stale_instrument_counts(100) == (2, 4)
+        with patch.object(health_monitor, "_trigger_recovery") as recover:
+            assert not health_monitor._recover_if_majority_stale(100)
+            recover.assert_not_called()
+
+            health_monitor._last_tick_by_instrument[3] = 94
+            assert health_monitor._recover_if_majority_stale(100)
+            recover.assert_called_once()
 
     def test_queue_backlog_warns_without_restarting_client(self, health_monitor):
         with patch.object(health_monitor, "_trigger_recovery") as recover:

@@ -210,6 +210,11 @@ class WebSocketProcess:
 
         # Subscribe to the token batch for this process
         if self.token_batch:
+            if len(self.token_batch) > OPTIMAL_TOKEN_BATCH_SIZE:
+                raise ValueError(
+                    f"WebSocket batch has {len(self.token_batch)} instruments; "
+                    f"Kitefront allows at most {OPTIMAL_TOKEN_BATCH_SIZE}."
+                )
             subscribe_msg = {"a": "subscribe", "v": self.token_batch}
             mode_msg = {"a": "mode", "v": ["full", self.token_batch]}
 
@@ -222,6 +227,13 @@ class WebSocketProcess:
             )
             await websocket.send(json.dumps(mode_msg))
             await asyncio.sleep(GENERAL_WAIT_TIME)
+
+    async def _unsubscribe_instruments(self, websocket):
+        """Release this process's token subscriptions before reconnecting."""
+        if self.token_batch:
+            await websocket.send(
+                json.dumps({"a": "unsubscribe", "v": self.token_batch})
+            )
 
     async def _enqueue_tick(self, tick):
         """Preserve received ticks by waiting for queue capacity instead of dropping."""
@@ -339,6 +351,8 @@ class WebSocketProcess:
                                             f"Websocket_index:{self.websocket_index}: "
                                             f"Kite rejected the subscription: {data.get('data')}"
                                         )
+                                        await self._unsubscribe_instruments(websocket)
+                                        break
                                 except json.JSONDecodeError:
                                     self.logger.warning(
                                         f"Websocket_index:{self.websocket_index}: Invalid JSON message: {message}"
@@ -371,6 +385,14 @@ class WebSocketProcess:
                                 )
                             break
                             
+                    if self._is_stop_requested() and connection_stage == "subscribed":
+                        try:
+                            await self._unsubscribe_instruments(websocket)
+                        except websockets.exceptions.ConnectionClosed as e:
+                            self.logger.debug(
+                                f"Websocket_index:{self.websocket_index}: "
+                                f"Socket closed before unsubscribe completed: {e}"
+                            )
                     await self._async_cleanup()
                 if not self._is_stop_requested():
                     await asyncio.sleep(NETWORK_WAIT_TIME)
