@@ -57,6 +57,7 @@ MAX_INTRADAY_ROWS = 390
 
 # Constants
 KOLKATA_TZ = pytz.timezone("Asia/Kolkata")
+STALE_INSTRUMENT_THRESHOLD_SECONDS = 5 * 60
 DEFAULT_PATH = Archiver.get_user_data_dir()
 
 # GitHub URLs for fallback data
@@ -881,6 +882,7 @@ class DataSharingManager:
             latest_datetime = None
             latest_date = None
             latest_time = None
+            instrument_latest_datetimes = {}
             
             sample_count = 0
             for symbol, df in data.items():
@@ -938,6 +940,8 @@ class DataSharingManager:
                         
                         if sample_count <= 5:  # Log first 5 symbols
                             self.logger.info(f"Latest from {symbol}: {dt}")
+                    if dt:
+                        instrument_latest_datetimes[symbol] = dt
             
             if latest_datetime is None:
                 self.logger.warning(f"⚠️ No valid timestamps found in pkl: {pkl_path}")
@@ -958,6 +962,20 @@ class DataSharingManager:
             is_trading_day = self.is_trading_day(now)
             
             if is_market_open_now:
+                stale_instruments = [
+                    symbol
+                    for symbol, instrument_latest in instrument_latest_datetimes.items()
+                    if (
+                        now - instrument_latest
+                    ).total_seconds() > STALE_INSTRUMENT_THRESHOLD_SECONDS
+                ]
+                stale_instrument_summary = (
+                    f"Latest per-instrument ticks stale > "
+                    f"{STALE_INSTRUMENT_THRESHOLD_SECONDS}s: "
+                    f"{len(stale_instruments)}/{len(instrument_latest_datetimes)}"
+                )
+                self.logger.info(stale_instrument_summary)
+
                 # DURING MARKET HOURS:
                 # For data from today, we only expect it to be up to the current time
                 # But we should allow a reasonable buffer (e.g., 5 minutes) for processing delay
@@ -972,16 +990,27 @@ class DataSharingManager:
                     if seconds_since_last_tick <= 300:  # 5 minutes buffer
                         is_fresh = True
                         stale_seconds = 0
-                        self.logger.info(f"✅ Data is fresh (market hours). Latest: {latest_datetime}, Current: {now}, Gap: {seconds_since_last_tick}s")
+                        self.logger.info(
+                            f"✅ Data is fresh (market hours). Latest: {latest_datetime}, "
+                            f"Current: {now}, Gap: {seconds_since_last_tick}s; "
+                            f"{stale_instrument_summary}"
+                        )
                     else:
                         is_fresh = False
                         stale_seconds = seconds_since_last_tick
-                        self.logger.warning(f"⚠️ ⚠️ Data is stale during market hours. Latest: {latest_datetime}, Current: {now}, Gap: {seconds_since_last_tick}s")
+                        self.logger.warning(
+                            f"⚠️ ⚠️ Data is stale during market hours. Latest: {latest_datetime}, "
+                            f"Current: {now}, Gap: {seconds_since_last_tick}s; "
+                            f"{stale_instrument_summary}"
+                        )
                 else:
                     # Data from a previous day - stale
                     is_fresh = False
                     stale_seconds = int((now - latest_datetime).total_seconds())
-                    self.logger.warning(f"⚠️ ⚠️ Data from previous day ({latest_date}) during market hours. Stale by {stale_seconds}s")
+                    self.logger.warning(
+                        f"⚠️ ⚠️ Data from previous day ({latest_date}) during market hours. "
+                        f"Stale by {stale_seconds}s; {stale_instrument_summary}"
+                    )
             else:
                 # OUTSIDE MARKET HOURS:
                 # Data should be up to the last market close

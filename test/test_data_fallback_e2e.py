@@ -176,6 +176,51 @@ class TestDataFallbackE2E(unittest.TestCase):
         
         print(f"✅ Stale data detected: is_fresh={is_fresh}, missing_days={missing_days}, stale_seconds={stale_seconds}")
 
+    def test_enhanced_freshness_logs_exact_stale_instrument_count(self):
+        import pandas as pd
+        import pytz
+        from pkbrokers.bot.dataSharingManager import DataSharingManager
+
+        data_mgr = DataSharingManager(data_dir=self.temp_dir)
+        pkl_path = os.path.join(self.temp_dir, "stale_counts.pkl")
+        with open(pkl_path, "wb") as file:
+            file.write(b"\0" * 2048)
+
+        now = datetime.now(pytz.timezone("Asia/Kolkata"))
+        sample_data = {
+            symbol: pd.DataFrame(
+                {"Close": [1.0]},
+                index=[now - timedelta(seconds=age)],
+            )
+            for symbol, age in {
+                "STALE_A": 301,
+                "STALE_B": 600,
+                "FRESH_A": 299,
+                "FRESH_B": 0,
+            }.items()
+        }
+        data_mgr.pickler.safe_load = MagicMock(return_value=(sample_data, True))
+        data_mgr.is_market_open = MagicMock(return_value=True)
+        data_mgr.is_trading_day = MagicMock(return_value=True)
+        data_mgr.logger = MagicMock()
+
+        data_mgr._validate_pkl_freshness_enhanced(pkl_path)
+
+        logged_messages = [
+            call.args[0]
+            for call in (
+                data_mgr.logger.info.call_args_list
+                + data_mgr.logger.warning.call_args_list
+            )
+        ]
+        self.assertTrue(
+            any(
+                "Latest per-instrument ticks stale > 300s: 2/4" in message
+                for message in logged_messages
+            ),
+            logged_messages,
+        )
+
     def test_load_pkl_into_candle_store(self):
         """Test loading pkl data into candle store."""
         from pkbrokers.bot.dataSharingManager import DataSharingManager
