@@ -650,6 +650,45 @@ class TestCommitPklFiles:
             
             assert result == False
 
+    def test_dated_intraday_pkl_uses_intraday_size_threshold(self, monkeypatch):
+        """A valid intraday file must not be checked against the daily threshold."""
+        import requests
+        from PKDevTools.classes import Archiver
+        from pkbrokers.bot.dataSharingManager import (
+            DataSharingManager,
+            INTRADAY_PKL_MIN_SIZE,
+        )
+
+        monkeypatch.setenv("CI_PAT", "test-token")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_mgr = DataSharingManager(data_dir=tmpdir)
+            dated_intraday = os.path.join(
+                tmpdir, "intraday_stock_data_16122026.pkl"
+            )
+            with open(dated_intraday, "wb") as file:
+                file.write(b"x" * int(1.08 * 1024 * 1024))
+            assert os.path.getsize(dated_intraday) > INTRADAY_PKL_MIN_SIZE
+
+            with patch.object(
+                Archiver,
+                "afterMarketStockDataExists",
+                return_value=(True, "stock_data_16122026.pkl"),
+            ), patch.object(
+                requests,
+                "get",
+                return_value=Mock(status_code=404),
+            ), patch.object(
+                requests,
+                "put",
+                return_value=Mock(status_code=201),
+            ) as mock_put:
+                result = data_mgr.commit_pkl_files()
+
+        assert result is True
+        assert mock_put.call_args.args[0].endswith(
+            "/actions-data-download/intraday_stock_data_16122026.pkl"
+        )
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

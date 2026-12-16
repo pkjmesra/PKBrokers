@@ -369,7 +369,7 @@ class DataSharingManager:
             is_fresh, latest_date, missing_days, last_trading_date, latest_time, stale_seconds = self.validate_pkl_freshness(pkl_path)
             if is_fresh and stale_seconds <= max_stale_seconds:
                 self.logger.info(f"[Refresh #{self._refresh_count}] ✓ Post-refresh validation: Fresh - {latest_date} {latest_time} (stale: {stale_seconds}s)")
-            else:
+            elif stale_seconds >= max_stale_seconds:
                 self.logger.warning(f"⚠️ [Refresh #{self._refresh_count}] ⚠ Post-refresh validation: Still stale by {stale_seconds}s")
             
             return True
@@ -1031,7 +1031,11 @@ class DataSharingManager:
                 else:
                     is_fresh = False
                     stale_seconds = int((reference_datetime - latest_datetime).total_seconds())
-                    self.logger.warning(f"⚠️ ⚠️ Data is stale by {stale_seconds} seconds. Latest: {latest_datetime}, Reference: {reference_datetime}")
+                    if stale_seconds > SECONDS_IN_1_MINUTE:
+                        self.logger.warning(
+                            f"⚠️ ⚠️ Data is stale outside market hours. Latest: {latest_datetime}, "
+                            f"Reference: {reference_datetime}, Stale by {stale_seconds}s"
+                        )
             
             # Calculate missing trading days
             last_trading_date = PKDateUtilities.tradingDate()
@@ -1940,13 +1944,23 @@ class DataSharingManager:
                 try:
                     # Double-check file size before committing
                     file_size = os.path.getsize(local_path)
-                    is_daily = 'daily' in remote_path or 'stock_data' in remote_path
                     is_intraday = 'intraday' in remote_path
-                    
-                    min_size = DAILY_PKL_MIN_SIZE if is_daily else INTRADAY_PKL_MIN_SIZE
+                    is_daily = not is_intraday and (
+                        'daily' in remote_path or 'stock_data' in remote_path
+                    )
+
+                    if is_intraday:
+                        min_size = INTRADAY_PKL_MIN_SIZE
+                    elif is_daily:
+                        min_size = DAILY_PKL_MIN_SIZE
+                    else:
+                        self.logger.warning(
+                            f"Skipping PKL with unrecognized data type: {remote_path}"
+                        )
+                        continue
                     
                     if file_size < min_size:
-                        self.logger.warning(f"⚠️ File {remote_path} size ({file_size/(1024*1024):.2f} MB) dropped below minimum during processing - skipping")
+                        self.logger.warning(f"⚠️ File {remote_path} size ({file_size/(1024*1024):.2f} MB) dropped below minimum ({min_size/(1024*1024):.2f} MB) during processing - skipping")
                         continue
                     
                     # Read file content
