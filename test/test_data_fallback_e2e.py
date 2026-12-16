@@ -68,6 +68,51 @@ class TestDataFallbackE2E(unittest.TestCase):
         self.assertTrue({"Open", "High", "Low", "Close", "Volume"}.issubset(data["RELIANCE"].columns))
         self.assertTrue(mock_get.called)
 
+    @patch("pkbrokers.bot.dataSharingManager.requests.get")
+    def test_download_from_github_checks_latest_market_sessions_first(self, mock_get):
+        """Prefer today's dated file after close, then fall back by trading date."""
+        import pandas as pd
+        from PKDevTools.classes.PKDateUtilities import PKDateUtilities
+        from pkbrokers.bot.dataSharingManager import DataSharingManager
+
+        sample_data = {
+            "RELIANCE": pd.DataFrame(
+                {
+                    "Open": range(100),
+                    "High": range(1, 101),
+                    "Low": range(100),
+                    "Close": range(1, 101),
+                    "Volume": range(100, 200),
+                },
+                index=pd.date_range("2026-01-01", periods=100),
+            )
+        }
+        mock_get.side_effect = [
+            *[MagicMock(status_code=404, content=b"") for _ in range(6)],
+            MagicMock(status_code=200, content=pickle.dumps(sample_data)),
+        ]
+        data_mgr = DataSharingManager(data_dir=self.temp_dir)
+        last_market_date = datetime(2026, 12, 16).date()
+
+        with patch.object(
+            PKDateUtilities, "tradingDate", return_value=last_market_date
+        ), patch.object(
+            PKDateUtilities,
+            "previousTradingDate",
+            side_effect=lambda trading_date: trading_date - timedelta(days=1),
+        ):
+            success, file_path, _ = data_mgr.download_from_github(
+                file_type="daily",
+                validate_freshness=False,
+            )
+
+        self.assertTrue(success)
+        self.assertTrue(os.path.exists(file_path))
+        first_url = mock_get.call_args_list[0].args[0]
+        seventh_url = mock_get.call_args_list[6].args[0]
+        self.assertIn("stock_data_16122026.pkl", first_url)
+        self.assertIn("stock_data_15122026.pkl", seventh_url)
+
     def test_url_patterns_cover_known_locations(self):
         """Test that URL patterns cover known pkl file locations."""
         from pkbrokers.bot.dataSharingManager import DataSharingManager, PKSCREENER_RAW_BASE, ACTIONS_DATA_BRANCH

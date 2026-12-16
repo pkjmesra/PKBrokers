@@ -456,8 +456,7 @@ class DataSharingManager:
             Tuple of (success, file_path, stale_seconds)
         """
         try:
-            from datetime import timedelta
-            today = datetime.now(KOLKATA_TZ)
+            from PKDevTools.classes.PKDateUtilities import PKDateUtilities
             
             if file_type == "daily":
                 output_path = self.get_daily_pkl_path()
@@ -469,9 +468,14 @@ class DataSharingManager:
             # Build list of URLs to try - multiple dates and locations
             urls_to_try = []
             
-            # Try last 10 days (to handle weekends/holidays)
-            for days_ago in range(0, 10):
-                check_date = today - timedelta(days=days_ago)
+            # Start at the most recent market session, then walk trading dates
+            # so weekends and exchange holidays do not consume the lookback.
+            check_date = PKDateUtilities.tradingDate()
+            self.logger.info(
+                f"Searching dated {file_type} PKLs from last market open date "
+                f"{check_date:%Y-%m-%d}"
+            )
+            for _ in range(10):
                 date_str_full = check_date.strftime('%d%m%Y')  # e.g., 29122025
                 # Short format without leading zero - compatible across platforms
                 day_no_zero = str(int(check_date.strftime('%d')))
@@ -491,6 +495,7 @@ class DataSharingManager:
                     urls_to_try.append(
                         f"{PKSCREENER_RAW_BASE}/{ACTIONS_DATA_BRANCH}/results/Data/{date_file}"
                     )
+                check_date = PKDateUtilities.previousTradingDate(check_date)
             
             # Keep daily and intraday fallbacks separate so one interval can
             # never be mistaken for the other.
@@ -1239,7 +1244,11 @@ class DataSharingManager:
         elif missing_days > 0:
             self.logger.warning(f"⚠️ daily_candles.pkl is missing {missing_days} trading days. Regenerating...")
         else:
-            self.logger.warning("⚠️ daily_candles.pkl does not exist or is invalid. Regenerating...")
+            self.logger.warning(
+                "Local daily_candles.pkl is missing or invalid; attempting to seed it "
+                "from the latest dated stock_data PKL on PKScreener before merging "
+                "current candle data."
+            )
         
         # Regenerate/update the daily PKL with current data from candle_store
         success, _ = self.export_daily_candles_to_pkl(candle_store, merge_with_historical=True)
