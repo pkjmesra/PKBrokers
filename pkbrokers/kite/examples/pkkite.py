@@ -162,7 +162,7 @@ def kite_ticks(
     
     logger.debug(f"kite_ticks received shared_stats: {dict(shared_stats) if shared_stats else 'None'}")
     logger.debug(f"shared_stats type: {type(shared_stats)}")
-    print(f"kite_ticks received ws_stop_event: {ws_stop_event}")
+    logger.debug(f"kite_ticks received ws_stop_event: {ws_stop_event}")
     # Test if we can modify it
     if shared_stats is not None:
         shared_stats['kite_ticks_received'] = True
@@ -183,7 +183,7 @@ def kite_ticks(
     
     # Store the stop event in watcher for WebSocket processes
     if ws_stop_event:
-        print(f"Setting ws_stop_event in watcher: {ws_stop_event}")
+        logger.debug(f"Setting ws_stop_event in watcher: {ws_stop_event}")
         watcher.set_ws_stop_event(ws_stop_event)
     
     if stop_queue is None:

@@ -79,13 +79,13 @@ MARKET_CLOSE_HOUR = 15
 MARKET_CLOSE_MINUTE = 30
 
 # Staleness threshold (seconds)
-MAX_STALE_SECONDS = 120  # 2 minutes
+MAX_STALE_SECONDS = 300  # 5 minutes
 MAX_NETWORK_TIMEOUT = 20 # 20 seconds for network operations
 SECONDS_IN_1_MINUTE = 60  # 60 seconds
 
 # Define minimum file sizes (in bytes)
 DAILY_PKL_MIN_SIZE = 20 * 1024 * 1024  # 20 MB
-INTRADAY_PKL_MIN_SIZE = 0.2 * 1024 * 1024  # 0.2 MB
+INTRADAY_PKL_MIN_SIZE = 0.1 * 1024 * 1024  # 0.1 MB
 
 # Holiday cache
 _holiday_cache: Optional[Dict[str, List[str]]] = None
@@ -101,7 +101,7 @@ class DataSharingManager:
     - Download fallback data from GitHub when no running instance available
     - Detect market close and auto-commit pkl files
     - Track trading holidays from NSE holiday list
-    - Automatic freshness validation with 2-minute staleness threshold
+    - Automatic freshness validation with 5-minute staleness threshold
     - Auto-refresh before sending or committing stale data
     """
     
@@ -974,7 +974,7 @@ class DataSharingManager:
                     f"{STALE_INSTRUMENT_THRESHOLD_SECONDS}s: "
                     f"{len(stale_instruments)}/{len(instrument_latest_datetimes)}"
                 )
-                self.logger.info(stale_instrument_summary)
+                self.logger.warning(stale_instrument_summary)
 
                 # DURING MARKET HOURS:
                 # For data from today, we only expect it to be up to the current time
@@ -987,7 +987,7 @@ class DataSharingManager:
                     seconds_since_last_tick = int((now - latest_datetime).total_seconds())
                     
                     # If data is within 10 minutes, consider it fresh (allows for processing delays)
-                    if seconds_since_last_tick <= 300:  # 5 minutes buffer
+                    if seconds_since_last_tick < MAX_STALE_SECONDS:  # 5 minutes buffer
                         is_fresh = True
                         stale_seconds = 0
                         self.logger.info(

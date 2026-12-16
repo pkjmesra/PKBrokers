@@ -128,7 +128,8 @@ class TokenManager:
                 self._save_update_environment(access_token=token)
                 return token
             else:
-                self.logger.error("🛑 Failed to obtain a valid token from bot")
+                if token and len(token) < 90 and len(token) >= 1:
+                    self.logger.error("🛑 Failed to obtain a valid token from bot")
                 try:
                     token = kite_auth()
                     if token and len(token) >= 90:
