@@ -278,6 +278,11 @@ jobs:
         ARCHIVE_DATE_STR: ${{ steps.get_date.outputs.date_str }}
       run: |
         echo "Checking for files to push to PKScreener with size validation..."
+
+        if [[ ! "$ARCHIVE_DATE_STR" =~ ^[0-9]{8}$ ]]; then
+          echo "Invalid archive date '$ARCHIVE_DATE_STR'; refusing to publish or clean dated files"
+          exit 1
+        fi
         
         # Define size thresholds (in bytes)
         TICKS_MIN_SIZE=500000        # 1 MB minimum for ticks.json
@@ -378,14 +383,70 @@ jobs:
         # Copy and validate daily pkl files
         echo ""
         echo "Validating daily pkl files (non-empty):"
-        validate_and_copy "$DAILY_CANDLES_FILE" "pkscreener-data/actions-data-download/daily_candles.pkl" $DAILY_PKL_MIN_SIZE "daily_candles.pkl"
-        validate_and_copy "$STOCK_DATA_FILE" "pkscreener-data/actions-data-download/stock_data_$ARCHIVE_DATE_STR.pkl" $DAILY_PKL_MIN_SIZE "stock_data_$ARCHIVE_DATE_STR.pkl"
+        if ! validate_and_copy "$DAILY_CANDLES_FILE" "pkscreener-data/actions-data-download/daily_candles.pkl" $DAILY_PKL_MIN_SIZE "daily_candles.pkl"; then
+          echo "Daily generic PKL was not copied"
+        fi
+        DATED_DAILY_VALID=false
+        if validate_and_copy "$STOCK_DATA_FILE" "pkscreener-data/actions-data-download/stock_data_$ARCHIVE_DATE_STR.pkl" $DAILY_PKL_MIN_SIZE "stock_data_$ARCHIVE_DATE_STR.pkl"; then
+          DATED_DAILY_VALID=true
+        fi
         
         # Copy and validate intraday pkl files
         echo ""
         echo "Validating intraday pkl files (non-empty):"
-        validate_and_copy "$INTRADAY_CANDLES_FILE" "pkscreener-data/actions-data-download/intraday_1m_candles.pkl" $INTRADAY_PKL_MIN_SIZE "intraday_1m_candles.pkl"
-        validate_and_copy "$INTRADAY_STOCK_DATA_FILE" "pkscreener-data/actions-data-download/intraday_stock_data_$ARCHIVE_DATE_STR.pkl" $INTRADAY_PKL_MIN_SIZE "intraday_stock_data_$ARCHIVE_DATE_STR.pkl"
+        if ! validate_and_copy "$INTRADAY_CANDLES_FILE" "pkscreener-data/actions-data-download/intraday_1m_candles.pkl" $INTRADAY_PKL_MIN_SIZE "intraday_1m_candles.pkl"; then
+          echo "Intraday generic PKL was not copied"
+        fi
+        DATED_INTRADAY_VALID=false
+        if validate_and_copy "$INTRADAY_STOCK_DATA_FILE" "pkscreener-data/actions-data-download/intraday_stock_data_$ARCHIVE_DATE_STR.pkl" $INTRADAY_PKL_MIN_SIZE "intraday_stock_data_$ARCHIVE_DATE_STR.pkl"; then
+          DATED_INTRADAY_VALID=true
+        fi
+
+        CLEAN_OLD_DATED_PKLS=$(python3 - <<'PY'
+        from datetime import datetime, time
+        from zoneinfo import ZoneInfo
+
+        from PKDevTools.classes.PKDateUtilities import PKDateUtilities
+
+        now = datetime.now(ZoneInfo("Asia/Kolkata"))
+        is_holiday, _ = PKDateUtilities.isTodayHoliday()
+        should_clean = (
+            now.weekday() < 5
+            and not is_holiday
+            and now.time() >= time(15, 35)
+        )
+        print("true" if should_clean else "false")
+        PY
+        )
+
+        if [ "$CLEAN_OLD_DATED_PKLS" = "true" ] &&
+           [ "$DATED_DAILY_VALID" = "true" ] &&
+           [ "$DATED_INTRADAY_VALID" = "true" ]; then
+          echo "Removing previous market-date PKLs after today's files were validated..."
+          python3 - "$ARCHIVE_DATE_STR" <<'PY'
+        import os
+        import re
+        import sys
+
+        directory = "pkscreener-data/actions-data-download"
+        current_date = sys.argv[1]
+        dated_pkl = re.compile(
+            r"(?:stock_data|intraday_stock_data)_(\d{8})\.pkl"
+        )
+        removed = 0
+
+        for name in os.listdir(directory):
+            match = dated_pkl.fullmatch(name)
+            if match and match.group(1) != current_date:
+                os.remove(os.path.join(directory, name))
+                print(f"Removed old dated PKL: {name}")
+                removed += 1
+
+        print(f"Removed {removed} previous-date PKL file(s)")
+        PY
+        elif [ "$CLEAN_OLD_DATED_PKLS" = "true" ]; then
+          echo "Skipping old PKL cleanup: today's dated daily and intraday files were not both validated"
+        fi
         
         # Check for any candles.db files (optional, no size validation)
         CANDLES_DB_FILE="$DATA_DIR/candles_$ARCHIVE_DATE_STR.db"
