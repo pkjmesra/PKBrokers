@@ -508,7 +508,7 @@ def download_historical_pkl(verbose: bool = True, past_offset: int = 30) -> Tupl
                     response = requests.get(url, timeout=30)
                     if response.status_code == 200 and len(response.content) > 1000000:  # > 1MB
                         data = pickle.loads(response.content)
-                        if isinstance(data, dict) and len(data) > 100:
+                        if isinstance(data, dict) and len(data) >= 100:
                             # Validate data quality - check rows per stock
                             sample_symbols = ['RELIANCE', 'TCS', 'INFY', 'HDFCBANK', 'ICICIBANK']
                             min_rows = 248  # Increased from 100 to 248 for better quality (approx 248 is full year)

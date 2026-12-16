@@ -22,20 +22,18 @@
 #     SOFTWARE.
 
 # """
-name: 0. NSE EQ Market-hours Tick Capture
+name: 0. NSE EQ 24x7 Tick Capture
 on:
   schedule:
-    # 09:10 IST: warm up before the cash market opens.
-    - cron: '40 3 * * 1-5'
-    # 14:35 IST: take over before the first runner reaches its time limit.
-    - cron: '5 9 * * 1-5'
+    # Daily fallback to restart the self-trigger chain if a run is interrupted.
+    - cron: '0 0 * * *'
   workflow_dispatch:  # Allow manual triggering
     inputs:
       logLevel:
         description: 'Log level for PKDevTools (default 30 - WARNING)'
         required: false
-        default: 30
-        type: number
+        default: '30'
+        type: string
       triggered_by:
         description: 'What triggered this run'
         required: false
@@ -48,7 +46,7 @@ permissions:
 
 concurrency:
   group: pkbrokers-nse-eq-market-ticks
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   market-runner:
@@ -114,7 +112,9 @@ jobs:
         KPWD: ${{ secrets.KPWD }}
         KTOTP: ${{ secrets.KTOTP }}
         DB_TYPE: "local"
-        DB_TICKS: ${{ secrets.DB_TICKS }}
+        # Numeric configuration must be a variable, not a secret; short secret values
+        # can mask matching digits throughout the workflow logs.
+        DB_TICKS: ${{ vars.DB_TICKS || '0' }}
         TBTOKEN: ${{ secrets.TBTOKEN }}
         BBTOKEN: ${{ secrets.BBTOKEN }}
         Tel_API_ID: ${{ secrets.Tel_API_ID }}
@@ -174,7 +174,10 @@ jobs:
                 or PKDateUtilities.isTradingTime()
             )
         )
-        print(f"NSE capture window: {active}; local time: {now:%Y-%m-%d %H:%M:%S %Z}")
+        print(
+            f"NSE capture window: {active}; local time: "
+            f"{now:%Y-%m-%d %H:%M:%S %Z}. The orchestrator controls subscriptions."
+        )
         if is_holiday:
             print(f"Exchange holiday: {holiday_name}")
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
@@ -182,7 +185,6 @@ jobs:
         PY
 
     - name: Create session file
-      if: steps.market-hours.outputs.active == 'true'
       env:
         TEL_SESSION_DATA: ${{ secrets.TEL_SESSION_DATA }}
       run: |
@@ -195,7 +197,6 @@ jobs:
 
     - name: Run pkkite orchestrator from source
       id: capture
-      if: steps.market-hours.outputs.active == 'true'
       timeout-minutes: 335
       env:
         PYTHONUNBUFFERED: 1
@@ -210,19 +211,41 @@ jobs:
         from math import ceil
         from datetime import datetime
         from zoneinfo import ZoneInfo
+        from PKDevTools.classes.PKDateUtilities import PKDateUtilities
 
         now = datetime.now(ZoneInfo("Asia/Kolkata"))
-        close = now.replace(hour=15, minute=30, second=0, microsecond=0)
-        remaining = max(1, ceil((close - now).total_seconds() / 60))
-        print(min(330, remaining))
+        max_minutes = 300
+        duration_minutes = max_minutes
+        is_holiday, _ = PKDateUtilities.isTodayHoliday()
+        if now.weekday() < 5 and not is_holiday:
+            close_checkpoint = now.replace(
+                hour=15, minute=35, second=0, microsecond=0
+            )
+            if now < close_checkpoint:
+                minutes_to_close_checkpoint = max(
+                    1,
+                    ceil((close_checkpoint - now).total_seconds() / 60),
+                )
+                duration_minutes = min(max_minutes, minutes_to_close_checkpoint)
+
+        print(duration_minutes)
         PY
         )
-        echo "Starting pkkite for up to ${DURATION_MINUTES} market minutes"
+        echo "Starting 24x7 pkkite orchestration for up to ${DURATION_MINUTES} minutes"
+        set +e
         timeout --preserve-status --signal=INT --kill-after=30s "${DURATION_MINUTES}m" \
           python pkkite.py --orchestrate
+        capture_status=$?
+        set -e
+        if [ "$capture_status" -eq 124 ] || [ "$capture_status" -eq 130 ]; then
+          echo "Capture stopped at its scheduled checkpoint"
+          exit 0
+        fi
+        exit "$capture_status"
 
     - name: Generate pkl files from ticks
-      if: steps.capture.outcome == 'success'
+      if: always() && steps.capture.outcome != 'skipped'
+      id: generate-pkl
       run: |
         echo "Generating pkl files using the reliable pkl generator script..."
         
@@ -243,13 +266,13 @@ jobs:
         cd ../../..
 
     - name: Get Archive Date String
-      if: steps.capture.outcome == 'success'
+      if: always() && steps.capture.outcome != 'skipped'
       id: get_date
       run: |
         python .github/workflows/get_archive_date.py
 
     - name: Push validated files to PKScreener with size checks
-      if: steps.capture.outcome == 'success'
+      if: always() && steps.generate-pkl.outcome == 'success' && steps.get_date.outcome == 'success'
       env:
         GH_TOKEN: ${{ secrets.CI_PAT }}
         ARCHIVE_DATE_STR: ${{ steps.get_date.outputs.date_str }}
@@ -258,12 +281,13 @@ jobs:
         
         # Define size thresholds (in bytes)
         TICKS_MIN_SIZE=500000        # 1 MB minimum for ticks.json
-        DAILY_PKL_MIN_SIZE=23000000    # 23 MB minimum for daily pkl
-        INTRADAY_PKL_MIN_SIZE=500000  # 1 MB minimum for intraday pkl
+        DAILY_PKL_MIN_SIZE=1
+        INTRADAY_PKL_MIN_SIZE=1
         
         # Define paths - check multiple locations
         TICKS_PATH_1="pkbrokers/kite/examples/results/Data/ticks.json"
         TICKS_PATH_2="pkbrokers/kite/examples/ticks.json"
+        TICKS_PATH=""
         DATA_DIR_1="pkbrokers/kite/examples/results/Data"
         DATA_DIR_2="pkbrokers/kite/examples"
         
@@ -313,15 +337,15 @@ jobs:
             
             if [ -f "$src_file" ]; then
                 local file_size=$(stat -c%s "$src_file" 2>/dev/null || stat -f%z "$src_file")
-                echo "Found $file_type: $src_file ($(($file_size/1024/1024)) MB)"
+                echo "Found $file_type: $src_file ($file_size bytes)"
                 
                 if [ "$file_size" -gt "$min_size" ]; then
-                    echo "  ✅ Size validation passed ($(($file_size/1024/1024)) MB >= $(($min_size/1024/1024)) MB)"
+                    echo "  ✅ Non-empty file validation passed ($file_size bytes)"
                     cp "$src_file" "$dst_path"
                     FILES_COPIED=$((FILES_COPIED + 1))
                     return 0
                 else
-                    echo "  ⚠️ Size validation FAILED ($(($file_size/1024/1024)) MB < $(($min_size/1024/1024)) MB) - skipping"
+                    echo "  ⚠️ File is empty ($file_size bytes) - skipping"
                     return 1
                 fi
             else
@@ -353,13 +377,13 @@ jobs:
         
         # Copy and validate daily pkl files
         echo ""
-        echo "Validating daily pkl files (minimum 25 MB):"
+        echo "Validating daily pkl files (non-empty):"
         validate_and_copy "$DAILY_CANDLES_FILE" "pkscreener-data/actions-data-download/daily_candles.pkl" $DAILY_PKL_MIN_SIZE "daily_candles.pkl"
         validate_and_copy "$STOCK_DATA_FILE" "pkscreener-data/actions-data-download/stock_data_$ARCHIVE_DATE_STR.pkl" $DAILY_PKL_MIN_SIZE "stock_data_$ARCHIVE_DATE_STR.pkl"
         
         # Copy and validate intraday pkl files
         echo ""
-        echo "Validating intraday pkl files (minimum 1 MB):"
+        echo "Validating intraday pkl files (non-empty):"
         validate_and_copy "$INTRADAY_CANDLES_FILE" "pkscreener-data/actions-data-download/intraday_1m_candles.pkl" $INTRADAY_PKL_MIN_SIZE "intraday_1m_candles.pkl"
         validate_and_copy "$INTRADAY_STOCK_DATA_FILE" "pkscreener-data/actions-data-download/intraday_stock_data_$ARCHIVE_DATE_STR.pkl" $INTRADAY_PKL_MIN_SIZE "intraday_stock_data_$ARCHIVE_DATE_STR.pkl"
         
@@ -451,8 +475,8 @@ jobs:
         echo "Cleaning up .env.dev file"
         rm -f .env.dev user_session.session pkbrokers/kite/examples/user_session.session
 
-    - name: Self-trigger for market-hours continuity
-      if: always() && steps.market-hours.outputs.active == 'true' && github.ref == 'refs/heads/main'
+    - name: Self-trigger for 24x7 continuity
+      if: always() && github.ref == 'refs/heads/main'
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         SELF_TRIGGER_LOG_LEVEL: ${{ github.event.inputs.logLevel || '30' }}

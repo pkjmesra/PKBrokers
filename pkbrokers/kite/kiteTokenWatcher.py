@@ -92,6 +92,7 @@ JSON_PROCESS_SPIN_OFF_WAIT_TIME_SEC = 1
  # keep it to 10k
 OPTIMAL_MAX_QUEUE_SIZE = 32767 if sys.platform.startswith("darwin") else 100000
 JSON_SAVE_INTERVAL = 5
+INTRADAY_PKL_EXPORT_INTERVAL_SECONDS = 60
 DATA_QUEUE_LOG_INTERVAL = 60
 STALE_THRESHOLD_SECONDS = 300
 TRIGGER_RECOVERY_STALE_PERCENTAGE_THRESHOLD = 50
@@ -1282,6 +1283,7 @@ class KiteTokenWatcher:
         self._processing_thread = None
         self._client_start_thread = None
         self._tick_saver = None
+        self._intraday_export_thread = None
         self._client_watchdog_thread = None
         self._shutdown_event = threading.Event()
         self._stop_queue = None
@@ -1592,6 +1594,7 @@ class KiteTokenWatcher:
                 target=self._process_ticks, daemon=True, name="TickProcessor"
             )
             self._processing_thread.start()
+            self._start_periodic_intraday_export()
 
             self.logger.debug("Started tick processing and database threads")
             self._client_start_thread = threading.Thread(
@@ -1613,6 +1616,39 @@ class KiteTokenWatcher:
         except Exception as e:
             self.logger.error(f"🛑 🛑 🛑 🛑 Error in client: {e}")
             self.stop()
+
+    def _start_periodic_intraday_export(self):
+        """Persist the current intraday candles while the exchange is open."""
+        if self._intraday_export_thread and self._intraday_export_thread.is_alive():
+            return
+
+        def export_intraday_periodically():
+            try:
+                from pkbrokers.bot.dataSharingManager import DataSharingManager
+
+                results_dir = os.path.join(os.getcwd(), "results", "Data")
+                os.makedirs(results_dir, exist_ok=True)
+                data_mgr = DataSharingManager(data_dir=results_dir)
+            except Exception as e:
+                self.logger.error(f"Failed to initialize periodic intraday export: {e}")
+                return
+
+            while not self._shutdown_event.wait(
+                INTRADAY_PKL_EXPORT_INTERVAL_SECONDS
+            ):
+                try:
+                    if not PKDateUtilities.isTradingTime():
+                        continue
+                    data_mgr.export_intraday_candles_to_pkl(self._candle_store)
+                except Exception as e:
+                    self.logger.error(f"Periodic intraday candle export failed: {e}")
+
+        self._intraday_export_thread = threading.Thread(
+            target=export_intraday_periodically,
+            daemon=True,
+            name="IntradayPklExporter",
+        )
+        self._intraday_export_thread.start()
 
     def _fetch_tokens_with_fallback(self) -> List[int]:
         """Fetch instrument tokens with multiple fallback strategies."""
@@ -2075,6 +2111,9 @@ class KiteTokenWatcher:
             self._processing_thread.join(timeout=thread_timeout)
             if self._processing_thread.is_alive():
                 self.logger.warning("⚠️ Processing thread did not terminate gracefully")
+
+        if self._intraday_export_thread and self._intraday_export_thread.is_alive():
+            self._intraday_export_thread.join()
 
         if self.json_writer:
             self.json_writer.stop()

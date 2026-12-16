@@ -572,6 +572,44 @@ class TestKiteTokenWatcher:
         assert 'ticks_processed' in shared_stats
         assert 'uptime_seconds' in shared_stats
 
+    def test_periodic_intraday_export_runs_during_market_hours(
+        self, watcher, monkeypatch, tmp_path
+    ):
+        monkeypatch.chdir(tmp_path)
+        export_completed = threading.Event()
+        data_manager = Mock()
+
+        def finish_export(candle_store):
+            watcher._shutdown_event.set()
+            export_completed.set()
+            return True, "intraday.pkl", None
+
+        data_manager.export_intraday_candles_to_pkl.side_effect = finish_export
+
+        with patch(
+            "pkbrokers.bot.dataSharingManager.DataSharingManager",
+            return_value=data_manager,
+        ) as manager_class, patch(
+            "pkbrokers.kite.kiteTokenWatcher.PKDateUtilities.isTradingTime",
+            side_effect=[False, True],
+        ) as is_trading_time, patch(
+            "pkbrokers.kite.kiteTokenWatcher.INTRADAY_PKL_EXPORT_INTERVAL_SECONDS",
+            0.01,
+        ):
+            watcher._start_periodic_intraday_export()
+
+            assert export_completed.wait(timeout=1)
+            watcher._intraday_export_thread.join(timeout=1)
+
+        manager_class.assert_called_once_with(
+            data_dir=os.path.join(str(tmp_path), "results", "Data")
+        )
+        data_manager.export_intraday_candles_to_pkl.assert_called_once_with(
+            watcher._candle_store
+        )
+        assert is_trading_time.call_count == 2
+        assert not watcher._intraday_export_thread.is_alive()
+
 class TestIntegration:
     """Integration tests for the components"""
 
