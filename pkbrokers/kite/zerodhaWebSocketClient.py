@@ -263,6 +263,8 @@ class WebSocketProcess:
         while not self._is_stop_requested():
             connection_stage = "connecting"
             total_ticks_received = 0
+            server_rejected = False
+            subscriptions_released = False
             try:
                 async with websockets.connect(
                     self._build_websocket_url(),
@@ -299,6 +301,7 @@ class WebSocketProcess:
                                 )
                             elif data.get("type") == "error":
                                 connection_stage = "server_error"
+                                server_rejected = True
                                 raise RuntimeError(
                                     f"Kite websocket rejected connection: {data.get('data')}"
                                 )
@@ -310,7 +313,6 @@ class WebSocketProcess:
                     connection_stage = "subscribed"
 
                     # Main message loop
-                    last_heartbeat = time.time()
                     last_tick_log = time.time()
                     tick_batch = 0
                     
@@ -349,19 +351,17 @@ class WebSocketProcess:
                                     if data.get("type") == "error":
                                         self.logger.error(
                                             f"Websocket_index:{self.websocket_index}: "
-                                            f"Kite rejected the subscription: {data.get('data')}"
+                                            f"Kite websocket error at stage={connection_stage}: "
+                                            f"{data.get('data')}"
                                         )
+                                        server_rejected = True
                                         await self._unsubscribe_instruments(websocket)
+                                        subscriptions_released = True
                                         break
                                 except json.JSONDecodeError:
                                     self.logger.warning(
                                         f"Websocket_index:{self.websocket_index}: Invalid JSON message: {message}"
                                     )
-
-                            # Send heartbeat if needed
-                            if time.time() - last_heartbeat > PING_INTERVAL:
-                                await websocket.send(json.dumps({"a": "ping"}))
-                                last_heartbeat = time.time()
 
                         except asyncio.TimeoutError:
                             await websocket.ping()
@@ -385,9 +385,14 @@ class WebSocketProcess:
                                 )
                             break
                             
-                    if self._is_stop_requested() and connection_stage == "subscribed":
+                    if (
+                        self._is_stop_requested()
+                        and connection_stage == "subscribed"
+                        and not subscriptions_released
+                    ):
                         try:
                             await self._unsubscribe_instruments(websocket)
+                            subscriptions_released = True
                         except websockets.exceptions.ConnectionClosed as e:
                             self.logger.debug(
                                 f"Websocket_index:{self.websocket_index}: "
@@ -395,7 +400,12 @@ class WebSocketProcess:
                             )
                     await self._async_cleanup()
                 if not self._is_stop_requested():
-                    await asyncio.sleep(NETWORK_WAIT_TIME)
+                    retry_delay = (
+                        HTTP_400_429_WAIT_TIME
+                        if server_rejected
+                        else NETWORK_WAIT_TIME
+                    )
+                    await asyncio.sleep(retry_delay)
             except websockets.exceptions.ConnectionClosedError as e:
                 if not self._is_stop_requested():
                     self.logger.warning(
@@ -407,13 +417,18 @@ class WebSocketProcess:
             except Exception as e:
                 if not self._is_stop_requested():
                     self.logger.error(
-                        f"🛑 🛑 🛑 🛑 Websocket_index:{self.websocket_index}: WebSocket connection error: {str(e)}. Reconnecting in {HTTP_400_429_WAIT_TIME} seconds..."
+                        f"🛑 🛑 🛑 🛑 Websocket_index:{self.websocket_index}: "
+                        f"WebSocket connection error at stage={connection_stage}: {str(e)}"
                     )
-                if "http 400" in str(e).lower() or "http 429" in str(e).lower():
+                if server_rejected:
+                    retry_delay = HTTP_400_429_WAIT_TIME
+                elif "http 400" in str(e).lower() or "http 429" in str(e).lower():
                     self.logger.warning(
                         f"Websocket_index:{self.websocket_index}: Hit rate limit or bad request. Waiting longer before reconnecting..."
                     )
-                    await asyncio.sleep(HTTP_400_429_WAIT_TIME)
+                    retry_delay = HTTP_400_429_WAIT_TIME
+                else:
+                    retry_delay = NETWORK_WAIT_TIME
                 if ("http 403" in str(e).lower() or "enctoken" in str(e).lower()) and not self.encToken_invalidated:
                     self.encToken_invalidated = True
                     # Try callback first (if available)
@@ -433,7 +448,7 @@ class WebSocketProcess:
                             self.logger.error(f"🛑 🛑 🛑 🛑 Token refresh callback failed: {callback_err}")
                     
                     self.encToken_invalidated = False
-                await asyncio.sleep(NETWORK_WAIT_TIME)
+                await asyncio.sleep(retry_delay)
 
     def setupLogger(self):
         if self.log_level > 0:

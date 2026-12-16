@@ -176,6 +176,78 @@ class TestWebSocketSubscriptions(unittest.TestCase):
             json.dumps({"a": "unsubscribe", "v": tokens})
         )
 
+    def test_uses_websocket_control_ping_without_json_ping_action(self):
+        stop_event = threading.Event()
+
+        class FakeWebSocket:
+            def __init__(self):
+                self.messages = iter(
+                    [
+                        json.dumps({"type": "instruments_meta"}),
+                        json.dumps({"type": "app_code"}),
+                        json.dumps({"type": "status"}),
+                        json.dumps({"type": "error", "data": "Unrecognized message."}),
+                    ]
+                )
+                self.sent = []
+
+            async def recv(self):
+                message = next(self.messages)
+                if '"type": "error"' in message:
+                    stop_event.set()
+                return message
+
+            async def send(self, message):
+                self.sent.append(json.loads(message))
+
+            async def ping(self):
+                return None
+
+            async def close(self):
+                return None
+
+        websocket = FakeWebSocket()
+
+        class FakeConnection:
+            async def __aenter__(self):
+                return websocket
+
+            async def __aexit__(self, exc_type, exc_value, traceback):
+                return False
+
+        process = WebSocketProcess(
+            enctoken="valid-enctoken",
+            user_id="AB12345",
+            api_key="kitefront",
+            token_batch=[101],
+            websocket_index=0,
+            data_queue=None,
+            stop_event=stop_event,
+        )
+        process.logger = MagicMock()
+
+        with patch(
+            "pkbrokers.kite.zerodhaWebSocketClient.websockets.connect",
+            return_value=FakeConnection(),
+        ), patch(
+            "pkbrokers.kite.zerodhaWebSocketClient.asyncio.sleep",
+            new=AsyncMock(),
+        ), patch(
+            "pkbrokers.kite.zerodhaWebSocketClient.time.time",
+            side_effect=[0, 0, 20, 20],
+        ):
+            asyncio.run(process._connect_websocket())
+
+        self.assertEqual(
+            websocket.sent,
+            [
+                {"a": "subscribe", "v": [101]},
+                {"a": "mode", "v": ["full", [101]]},
+                {"a": "unsubscribe", "v": [101]},
+            ],
+        )
+        self.assertFalse(any(message.get("a") == "ping" for message in websocket.sent))
+
     def test_queue_backpressure_does_not_drop_ticks(self):
         tick_queue = queue.Queue(maxsize=1)
         tick_queue.put({"instrument_token": 1})
