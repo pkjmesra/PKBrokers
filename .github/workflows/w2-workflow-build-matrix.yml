@@ -216,24 +216,24 @@ jobs:
             OUT_PATH: /home/runner/work/PKBrokers/PKBrokers/dist/pkkite_arm64.bin
             FILE_NAME: pkkite_arm64.bin
 
-          - os: macos-latest
-            platform_id: macosx_arm64
-            TARGET: MacOS
-            CMD_BUILD: |
-              pyinstaller --onefile --windowed pkbrokers/kite/examples/pkkite.py --hidden-import PKDevTools
-              ls /Users/runner/work/PKBrokers/PKBrokers/dist
-              mv /Users/runner/work/PKBrokers/PKBrokers/dist/pkkite /Users/runner/work/PKBrokers/PKBrokers/dist/pkkite_arm64.run
-            DEP_BUILD: |
-              python3 -m pip install --upgrade pip
-              pip3 uninstall -y PKDevTools
-              pip3 install -r requirements.txt
-              pip3 install -r requirements-dev.txt
-              pip3 install -e . libsql
-            TEST_BUILD: |
-              /Users/runner/work/PKBrokers/PKBrokers/dist/pkkite_arm64.run -e -a Y -o H
-              exit $?
-            OUT_PATH: /Users/runner/work/PKBrokers/PKBrokers/dist/pkkite_arm64.run
-            FILE_NAME: pkkite_arm64.run
+          # - os: macos-latest
+          #   platform_id: macosx_arm64
+          #   TARGET: MacOS
+          #   CMD_BUILD: |
+          #     pyinstaller --onefile --windowed pkbrokers/kite/examples/pkkite.py --hidden-import PKDevTools
+          #     ls /Users/runner/work/PKBrokers/PKBrokers/dist
+          #     mv /Users/runner/work/PKBrokers/PKBrokers/dist/pkkite /Users/runner/work/PKBrokers/PKBrokers/dist/pkkite_arm64.run
+          #   DEP_BUILD: |
+          #     python3 -m pip install --upgrade pip
+          #     pip3 uninstall -y PKDevTools
+          #     pip3 install -r requirements.txt
+          #     pip3 install -r requirements-dev.txt
+          #     pip3 install -e . libsql
+          #   TEST_BUILD: |
+          #     /Users/runner/work/PKBrokers/PKBrokers/dist/pkkite_arm64.run -e -a Y -o H
+          #     exit $?
+          #   OUT_PATH: /Users/runner/work/PKBrokers/PKBrokers/dist/pkkite_arm64.run
+          #   FILE_NAME: pkkite_arm64.run
           
           - os: macos-15
             platform_id: macosx_x86_64
