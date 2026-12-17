@@ -42,7 +42,7 @@ from PKDevTools.classes.PKDateUtilities import PKDateUtilities
 from pkbrokers.kite.tokenManager import TokenManager
 
 MAX_CANDLES_COUNT = 365
-
+MAX_CANDLES_MINUTE_COUNT = 375
 
 class Historical_Interval(Enum):
     """
@@ -519,7 +519,7 @@ class KiteTickerHistory:
     def timedelta_for_interval(self, interval: str = "day"):
         intervals_dict = {
             "day": timedelta(days=MAX_CANDLES_COUNT),
-            "minute": timedelta(minutes=MAX_CANDLES_COUNT),
+            "minute": timedelta(minutes=MAX_CANDLES_MINUTE_COUNT),
             "5minute": timedelta(minutes=5 * MAX_CANDLES_COUNT),
             "10minute": timedelta(minutes=10 * MAX_CANDLES_COUNT),
             "30minute": timedelta(minutes=30 * MAX_CANDLES_COUNT),
@@ -711,9 +711,12 @@ class KiteTickerHistory:
                 err_str = str(e).lower()
                 is_forbidden = "403 client error" in err_str or "forbidden" in err_str or "401" in err_str
                 if attempt < max_retries - 1:
-                    if (response and response.status_code not in [400, 500]) or is_forbidden:
-                        if (response.status_code in [401, 403]) or is_forbidden:
-                            self.logger.warning(f"Token expired (HTTP {response.status_code}), refreshing...")
+                    status_code = response.status_code if response is not None else None
+                    if status_code not in [400, 500] or is_forbidden:
+                        if status_code in [401, 403] or is_forbidden:
+                            self.logger.warning(
+                                f"Token expired or rejected (HTTP {status_code}), refreshing..."
+                            )
                             # Invalidate cache so next get_valid_token() forces a fresh token
                             self._token_manager.invalidate_token()
                         self.update_session_headers()
@@ -721,7 +724,7 @@ class KiteTickerHistory:
                         continue
                     time.sleep(2**attempt)
                 else:
-                    if response and response.status_code in [401, 403]:
+                    if response is not None and response.status_code in [401, 403]:
                         self.logger.error(
                             "🛑 🛑 🛑 🛑 ❌❌❌ Either check the rate-limit violations or manually refresh the token! ❌❌❌"
                         )
@@ -797,16 +800,32 @@ class KiteTickerHistory:
             >>>         print(f"Token {token}: {len(data['data']['candles'])} candles")
         """
         begin_time = time.time()
-        if interval != Historical_Interval.day.value:
-            past_offset = 0
         if not instruments:
             raise ValueError("list of instruments is required")
         if from_date is None or len(from_date) == 0:
-            from_date = PKDateUtilities.YmdStringFromDate(
-                PKDateUtilities.currentDateTime()
-                - self.timedelta_for_interval(interval=interval.lower())
-                # - timedelta(days=past_offset)
-            ) if past_offset == 0 else PKDateUtilities.nthPastTradingDateStringFromFutureDate(n=past_offset)
+            now = PKDateUtilities.currentDateTime()
+            if interval.lower() == Historical_Interval.day.value:
+                from_date = (
+                    PKDateUtilities.YmdStringFromDate(
+                        now - self.timedelta_for_interval(interval="day")
+                    )
+                    if past_offset == 0
+                    else PKDateUtilities.nthPastTradingDateStringFromFutureDate(
+                        n=past_offset
+                    )
+                )
+            elif interval.lower() == Historical_Interval.min_1.value:
+                # `past_offset` is the number of minutes for intraday minute
+                # requests. 375 covers NSE's 09:15-15:30 session. This must not
+                # be interpreted as a trading-day offset.
+                minute_offset = past_offset if past_offset > 0 else 375
+                from_date = PKDateUtilities.YmdStringFromDate(
+                    now - timedelta(minutes=minute_offset)
+                )
+            else:
+                from_date = PKDateUtilities.YmdStringFromDate(
+                    now - self.timedelta_for_interval(interval=interval.lower())
+                )
         if to_date is None or len(to_date) == 0:
             to_date = PKDateUtilities.YmdStringFromDate(
                 PKDateUtilities.currentDateTime()
