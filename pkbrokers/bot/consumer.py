@@ -265,8 +265,25 @@ async def get_pktickbot_response_command(command: str = "/ticks"):
                     response["file_size"] = event.message.document.size
 
                 elif event.message.text:
+                    text = event.message.text
+                    if command in ["/token", "/refresh_token", "refresh_token"]:
+                        stripped = text.strip()
+                        plausible_token = (
+                            len(stripped) >= 90
+                            and stripped.upper() != "N/A"
+                            and re.fullmatch(
+                                r"[A-Za-z0-9+/=_:%.-]+", stripped
+                            )
+                            is not None
+                        )
+                        if not plausible_token:
+                            log.default_logger().debug(
+                                "Ignoring non-token Telegram response while requesting "
+                                f"{command}"
+                            )
+                            return
                     response["type"] = "text"
-                    response["content"] = event.message.text if (len(event.message.text) > 0 and event.message.text.strip() != "N/A") else ""
+                    response["content"] = text if (len(text) > 0 and text.strip() != "N/A") else ""
 
                 elif event.message.photo:
                     response["type"] = "photo"

@@ -28,6 +28,7 @@ import time
 import fcntl
 import pickle
 import threading
+import re
 from PKDevTools.classes import Archiver
 from PKDevTools.classes.log import default_logger
 from pkbrokers.kite.examples.externals import kite_auth
@@ -76,11 +77,28 @@ class TokenManager:
             with open(self.cache_file, 'rb') as f:
                 data = pickle.load(f)
             # Validate structure
-            if isinstance(data, dict) and 'token' in data and 'timestamp' in data:
+            if (
+                isinstance(data, dict)
+                and 'token' in data
+                and 'timestamp' in data
+                and self.is_valid_token(data.get('token'))
+            ):
                 return data
         except Exception:
             pass
         return None
+
+    @staticmethod
+    def is_valid_token(token):
+        """Reject status/error text and other values that cannot be headers."""
+        if not isinstance(token, str):
+            return False
+        token = token.strip()
+        if not token or token.upper() == "N/A" or len(token) < 90:
+            return False
+        if any(character.isspace() or ord(character) < 32 for character in token):
+            return False
+        return re.fullmatch(r"[A-Za-z0-9+/=_:%.-]+", token) is not None
 
     def _write_cache(self, token):
         data = {
@@ -117,22 +135,22 @@ class TokenManager:
             token = str(token).strip() if token else None
 
             # If token is invalid (None or too short), ask for a fresh one
-            if not token or len(token) < 90:
+            if not self.is_valid_token(token):
                 self.logger.warning("Current token invalid or missing, requesting /refresh_token...")
                 token = orchestrate_consumer(command="/refresh_token")
                 token = str(token).strip() if token else None
 
-            if token and len(token) >= 90:
+            if self.is_valid_token(token):
                 self._write_cache(token)
                 self.logger.info("Token refreshed and cached")
                 self._save_update_environment(access_token=token)
                 return token
             else:
-                if token and len(token) < 90 and len(token) >= 1:
+                if token:
                     self.logger.error("🛑 Failed to obtain a valid token from bot")
                 try:
                     token = kite_auth()
-                    if token and len(token) >= 90:
+                    if self.is_valid_token(token):
                         self._write_cache(token)
                         self.logger.info("Token obtained via direct auth and cached")
                         return token

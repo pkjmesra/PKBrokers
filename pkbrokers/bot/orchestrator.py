@@ -1435,7 +1435,7 @@ def orchestrate_consumer(command: str = "/ticks"):
     elif response["type"] in ["photo"]:
         print("We can also get photo")
     elif response["type"] in ["text"]:
-        if command in ["/token", "refresh_token"]:
+        if command in ["/token", "/refresh_token", "refresh_token"]:
 
             from pkbrokers.envupdater import env_update_context
 

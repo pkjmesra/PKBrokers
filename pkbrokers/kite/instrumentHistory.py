@@ -191,10 +191,8 @@ class KiteTickerHistory:
         local_secrets = PKEnvironment().allSecrets
         self.logger = default_logger()
         if enctoken is None or len(enctoken) == 0:
-            enctoken = (
-                os.environ.get(
-                    "KTOKEN", local_secrets.get("KTOKEN", "You need your Kite token")
-                ),
+            enctoken = os.environ.get(
+                "KTOKEN", local_secrets.get("KTOKEN", "You need your Kite token")
             )
         if user_id is None or len(user_id) == 0:
             user_id = os.environ.get(
@@ -257,8 +255,10 @@ class KiteTickerHistory:
 
     def update_session_headers(self):
         token = self._token_manager.get_valid_token()
-        if not token:
-            raise ValueError("Cannot obtain valid Kite token")
+        if not self._token_manager.is_valid_token(token):
+            raise ValueError(
+                "Cannot obtain a valid Kite enctoken (bot/status text is not accepted)"
+            )
         # Set all required headers and cookies
         self.session.headers.update(
             {
