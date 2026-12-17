@@ -567,3 +567,13 @@ jobs:
           "https://api.github.com/repos/${{ github.repository }}/actions/workflows/w0-workflow-ticks-update.yml/dispatches" \
           --data "$payload"
         echo "✅ Next market-hours tick capture run dispatched"
+
+    - name: Delete this repo workflow run
+      shell: bash
+      if: always()
+      run: |
+        gh run list --status success --limit 400 --json databaseId -q '.[].databaseId' | xargs -IID gh api "repos/$(gh repo view --json nameWithOwner -q .nameWithOwner)/actions/runs/ID" -X DELETE
+        gh run list --status cancelled --limit 400 --json databaseId -q '.[].databaseId' | xargs -IID gh api "repos/$(gh repo view --json nameWithOwner -q .nameWithOwner)/actions/runs/ID" -X DELETE
+        gh run list --status completed --limit 400 --json databaseId -q '.[].databaseId' | xargs -IID gh api "repos/$(gh repo view --json nameWithOwner -q .nameWithOwner)/actions/runs/ID" -X DELETE
+      env:
+        GH_TOKEN : ${{secrets.GITHUB_TOKEN}}
