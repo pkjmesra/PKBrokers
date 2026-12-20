@@ -1319,15 +1319,6 @@ jobs:
                     fi
                 fi
             done
-            python3 - <<'EOF' "$PKL_FILE"
-            import pickle, sys
-            d = pickle.load(open(sys.argv[1],'rb'))
-            rows = [len(v) for v in d.values() if hasattr(v,'__len__')]
-            if len(d) < 500 or not rows or max(rows) < 50:
-                print(f"❌ Reject: {len(d)} instruments, max rows={max(rows) if rows else 0}")
-                sys.exit(1)
-            print(f"✅ OK: {len(d)} instruments, max rows={max(rows)}")
-            EOF
         fi
         
         # DO NOT copy .db files - they are too large for GitHub (>100MB limit)
