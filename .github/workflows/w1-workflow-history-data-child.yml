@@ -1295,15 +1295,16 @@ jobs:
                 if [ -f "$PKL_FILE" ]; then
                     file_size=$(stat -c%s "$PKL_FILE" 2>/dev/null || stat -f%z "$PKL_FILE")
                     if [ "$file_size" -gt "$MIN_SIZE" ]; then
-                        python3 - <<'EOF' "$PKL_FILE"
+                        if python3 -c "
                         import pickle, sys
-                        d = pickle.load(open(sys.argv[1],'rb'))
+                        d = pickle.load(open('$PKL_FILE','rb'))
                         rows = [len(v) for v in d.values() if hasattr(v,'__len__')]
-                        if len(d) < 500 or not rows or max(rows) < 50:
-                            print(f"❌ Reject: {len(d)} instruments, max rows={max(rows) if rows else 0}")
+                        n = len(d); max_rows = max(rows) if rows else 0
+                        if n < 500 or max_rows < 50:
+                            print(f'❌ Reject: {n} instruments, max rows={max_rows}')
                             sys.exit(1)
-                        print(f"✅ OK: {len(d)} instruments, max rows={max(rows)}")
-                        EOF
+                        print(f'✅ OK: {n} instruments, max rows={max_rows}')
+                        "; then
                         echo "✅ Found valid $PERIOD pkl: $PKL_FILE ($(($file_size/1024/1024)) MB)"
                         cp "$PKL_FILE" "actions-data-download/$TARGET_FILE"
                         cp "$PKL_FILE" "actions-data-download/$GENERIC_FILE"
