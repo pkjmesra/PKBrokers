@@ -1164,7 +1164,7 @@ jobs:
         
         # Define size thresholds
         DAILY_MIN_SIZE=25000000  # 25 MB minimum for daily
-        INTRADAY_MIN_SIZE=100000  # 100KB minimum for intraday
+        INTRADAY_MIN_SIZE=15000000  # 15 MB minimum for intraday
         
         # Determine pkl filename based on period and size thresholds
         case "$PERIOD" in
@@ -1295,6 +1295,15 @@ jobs:
                 if [ -f "$PKL_FILE" ]; then
                     file_size=$(stat -c%s "$PKL_FILE" 2>/dev/null || stat -f%z "$PKL_FILE")
                     if [ "$file_size" -gt "$MIN_SIZE" ]; then
+                        python3 - <<'EOF' "$PKL_FILE"
+                        import pickle, sys
+                        d = pickle.load(open(sys.argv[1],'rb'))
+                        rows = [len(v) for v in d.values() if hasattr(v,'__len__')]
+                        if len(d) < 500 or not rows or max(rows) < 50:
+                            print(f"❌ Reject: {len(d)} instruments, max rows={max(rows) if rows else 0}")
+                            sys.exit(1)
+                        print(f"✅ OK: {len(d)} instruments, max rows={max(rows)}")
+                        EOF
                         echo "✅ Found valid $PERIOD pkl: $PKL_FILE ($(($file_size/1024/1024)) MB)"
                         cp "$PKL_FILE" "actions-data-download/$TARGET_FILE"
                         cp "$PKL_FILE" "actions-data-download/$GENERIC_FILE"
@@ -1306,6 +1315,15 @@ jobs:
                     fi
                 fi
             done
+            python3 - <<'EOF' "$PKL_FILE"
+            import pickle, sys
+            d = pickle.load(open(sys.argv[1],'rb'))
+            rows = [len(v) for v in d.values() if hasattr(v,'__len__')]
+            if len(d) < 500 or not rows or max(rows) < 50:
+                print(f"❌ Reject: {len(d)} instruments, max rows={max(rows) if rows else 0}")
+                sys.exit(1)
+            print(f"✅ OK: {len(d)} instruments, max rows={max(rows)}")
+            EOF
         fi
         
         # DO NOT copy .db files - they are too large for GitHub (>100MB limit)

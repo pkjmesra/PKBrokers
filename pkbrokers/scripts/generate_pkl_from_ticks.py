@@ -728,10 +728,10 @@ def find_sqlite_database(verbose: bool = True) -> Optional[str]:
     """Find SQLite history database in common locations."""
     
     search_paths = [
-        os.path.expanduser('~/.PKDevTools_userdata'),
-        os.path.expanduser('~/.pkbrokers'),
+        'results/Data',                        # ← the path the workflow explicitly populated
         '.',
-        'results/Data',
+        os.path.expanduser('~/.pkbrokers'),
+        os.path.expanduser('~/.PKDevTools_userdata'),
     ]
     
     db_names = ['instrument_history.db', 'kite_history.db', 'history.db']
@@ -1266,27 +1266,36 @@ def load_from_sqlite_intraday(db_path: str, verbose: bool = True) -> Dict:
             log(f"Could not load from instruments table: {e}", verbose)
         
         # Group by instrument token
+        skipped = 0
         for token, group in df.groupby('instrument_token'):
-            symbol = token_to_symbol.get(token, str(token))
-            
-            # Sort by timestamp
-            group = group.sort_values('timestamp')
-            
-            cols_to_use = ['timestamp', 'open', 'high', 'low', 'close', 'volume']
-            group_df = group[cols_to_use].copy()
-            group_df['timestamp'] = pd.to_datetime(group_df['timestamp'], format='mixed', utc=True)
-            group_df.set_index('timestamp', inplace=True)
-            
-            if hasattr(group_df.index, 'tz') and group_df.index.tz is not None:
-                group_df.index = group_df.index.tz_convert(KOLKATA_TZ)
-            else:
-                group_df.index = group_df.index.tz_localize(KOLKATA_TZ)
-            
-            group_df.columns = ['Open', 'High', 'Low', 'Close', 'Volume']
-            candles[symbol] = group_df
+            try:
+                symbol = token_to_symbol.get(token, str(token))
+                
+                # Sort by timestamp
+                group = group.sort_values('timestamp')
+                
+                cols_to_use = ['timestamp', 'open', 'high', 'low', 'close', 'volume']
+                group_df = group[cols_to_use].copy()
+                group_df['timestamp'] = pd.to_datetime(group_df['timestamp'], errors='coerce', format='mixed', utc=True)
+                group_df = group_df.dropna(subset=['timestamp'])
+                if group_df.empty:
+                    continue
+                group_df.set_index('timestamp', inplace=True)
+                
+                if hasattr(group_df.index, 'tz') and group_df.index.tz is not None:
+                    group_df.index = group_df.index.tz_convert(KOLKATA_TZ)
+                else:
+                    group_df.index = group_df.index.tz_localize(KOLKATA_TZ)
+                
+                group_df.columns = ['Open', 'High', 'Low', 'Close', 'Volume']
+                candles[symbol] = group_df
+            except Exception as e:
+                skipped += 1
+                log(f"⚠️ Skipping token {token}: {e}", verbose)
+                continue
         
         conn.close()
-        log(f"Converted {len(candles)} instruments from intraday database data", verbose)
+        log(f"Converted {len(candles)} instruments ({skipped} skipped) from intraday DB", verbose)
         
     except Exception as e:
         log(f"Error loading intraday from database: {e}", verbose)
@@ -1358,7 +1367,20 @@ def main():
         if not db_path:
             log("❌ No database found in db-only mode!", verbose)
             sys.exit(1)
-        
+
+        if data_interval != 'day':
+            # Confirm the DB actually has the requested interval
+            conn = sqlite3.connect(db_path)
+            n = conn.execute(
+                "SELECT COUNT(*) FROM instrument_history WHERE interval = ?",
+                (data_interval,)
+            ).fetchone()[0]
+            conn.close()
+            if n < 100_000:   # a real minute DB has hundreds of thousands of rows
+                log(f"❌ DB {db_path} has only {n} rows with interval={data_interval}. "
+                    f"Refusing to write an intraday pkl.", verbose)
+                sys.exit(1)
+                
         if data_interval == 'day':
             log(f"\n[DB-ONLY MODE] Loading daily candles from: {db_path}", verbose)
             db_candles = load_from_sqlite(db_path, verbose)
