@@ -1305,12 +1305,15 @@ jobs:
                             sys.exit(1)
                         print(f'✅ OK: {n} instruments, max rows={max_rows}')
                         "; then
-                        echo "✅ Found valid $PERIOD pkl: $PKL_FILE ($(($file_size/1024/1024)) MB)"
-                        cp "$PKL_FILE" "actions-data-download/$TARGET_FILE"
-                        cp "$PKL_FILE" "actions-data-download/$GENERIC_FILE"
-                        FILES_COPIED=$((FILES_COPIED + 1))
-                        COMMIT_NEEDED=true
-                        break
+                            echo "✅ Found valid $PERIOD pkl: $PKL_FILE ($(($file_size/1024/1024)) MB)"
+                            cp "$PKL_FILE" "actions-data-download/$TARGET_FILE"
+                            cp "$PKL_FILE" "actions-data-download/$GENERIC_FILE"
+                            FILES_COPIED=$((FILES_COPIED + 1))
+                            COMMIT_NEEDED=true
+                            break
+                        else
+                            echo "⚠️ Validation failed for $PKL_FILE — skipping"
+                        fi
                     else
                         echo "⚠️ File too small (needs >$(($MIN_SIZE/1024/1024)) MB): $PKL_FILE ($(($file_size/1024/1024)) MB)"
                     fi
