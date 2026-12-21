@@ -1296,15 +1296,15 @@ jobs:
                     file_size=$(stat -c%s "$PKL_FILE" 2>/dev/null || stat -f%z "$PKL_FILE")
                     if [ "$file_size" -gt "$MIN_SIZE" ]; then
                         if python3 -c "
-                        import pickle, sys
-                        d = pickle.load(open('$PKL_FILE','rb'))
-                        rows = [len(v) for v in d.values() if hasattr(v,'__len__')]
-                        n = len(d); max_rows = max(rows) if rows else 0
-                        if n < 500 or max_rows < 50:
-                            print(f'❌ Reject: {n} instruments, max rows={max_rows}')
-                            sys.exit(1)
-                        print(f'✅ OK: {n} instruments, max rows={max_rows}')
-                        "; then
+        import pickle, sys
+        d = pickle.load(open('$PKL_FILE','rb'))
+        rows = [len(v) for v in d.values() if hasattr(v,'__len__')]
+        n = len(d); max_rows = max(rows) if rows else 0
+        if n < 500 or max_rows < 50:
+            print(f'❌ Reject: {n} instruments, max rows={max_rows}')
+            sys.exit(1)
+        print(f'✅ OK: {n} instruments, max rows={max_rows}')
+        "; then
                             echo "✅ Found valid $PERIOD pkl: $PKL_FILE ($(($file_size/1024/1024)) MB)"
                             cp "$PKL_FILE" "actions-data-download/$TARGET_FILE"
                             cp "$PKL_FILE" "actions-data-download/$GENERIC_FILE"
@@ -1549,6 +1549,7 @@ jobs:
 
     - name: Checkout PKScreener code
       uses: actions/checkout@v4
+      if: steps.check_weekend.outputs.is_weekend == 'true'
       with:
         repository: pkjmesra/PKScreener
         ref: main
@@ -1559,9 +1560,11 @@ jobs:
         python-version: '3.12'
 
     - name: Install dependencies for download script
+      if: steps.check_weekend.outputs.is_weekend == 'true'
       run: pip install requests PKDevTools
 
     - name: Create .env.dev file with secrets
+      if: steps.check_weekend.outputs.is_weekend == 'true'
       env:
         CHAT_ID: ${{ secrets.CHAT_ID }}
         TOKEN: ${{ secrets.TOKEN }}
@@ -1619,12 +1622,14 @@ jobs:
         echo "Created .env.dev"
 
     - name: Create Telegram session file
+      if: steps.check_weekend.outputs.is_weekend == 'true'
       run: |
         echo "${{ secrets.TEL_SESSION_DATA }}" | base64 -d > user_session.session
         chmod 600 user_session.session
 
     - name: Get Linux binary download URL
       id: get_binary_url
+      if: steps.check_weekend.outputs.is_weekend == 'true'
       run: |
         # Use githubutilities.py which should output DOWNLOAD_URL for the current OS
         python3 .github/workflows/githubutilities.py -d
@@ -1640,6 +1645,7 @@ jobs:
         fi
 
     - name: Download and validate Linux executable
+      if: steps.check_weekend.outputs.is_weekend == 'true'
       run: |
         BINARY_NAME="pkscreenercli_x64.bin"
         DOWNLOAD_URL="${{ steps.get_binary_url.outputs.download_url }}"
@@ -1663,6 +1669,7 @@ jobs:
         echo "✅ Valid Linux binary ready: $BINARY_NAME"
 
     - name: Run weekend scan
+      if: steps.check_weekend.outputs.is_weekend == 'true'
       run: |
         echo "Running scan: ./pkscreenercli_x64.bin -a Y -e -o X:12:0 -l"
         ./pkscreenercli_x64.bin -a Y -e -o X:12:0 -l
@@ -1673,6 +1680,7 @@ jobs:
         PK_DEBUG_ALL: 1
 
     - name: Commit resulting PKL files after scan
+      if: steps.check_weekend.outputs.is_weekend == 'true'
       env:
         CI_PAT: ${{ secrets.CI_PAT }}
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
