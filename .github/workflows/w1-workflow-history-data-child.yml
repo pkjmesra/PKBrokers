@@ -1253,42 +1253,42 @@ jobs:
                 echo "⚠️ No valid daily pkl file found meeting size requirement"
             fi
             
-            # Also try to commit intraday from local files for day period
-            INTRADAY_MIN_SIZE=$INTRADAY_MIN_SIZE  # Use intraday size for intraday files
+            # # Also try to commit intraday from local files for day period
+            # INTRADAY_MIN_SIZE=$INTRADAY_MIN_SIZE  # Use intraday size for intraday files
             
-            for PKL_FILE in "$RESULTS_DATA_DIR"/intraday_stock_data_*.pkl "$RESULTS_DATA_DIR"/intraday_1m_candles.pkl; do
-                if [ -f "$PKL_FILE" ]; then
-                    file_size=$(stat -c%s "$PKL_FILE" 2>/dev/null || stat -f%z "$PKL_FILE")
-                    if [ "$file_size" -gt "$INTRADAY_MIN_SIZE" ]; then
-                        echo "✅ Found valid intraday pkl: $PKL_FILE ($(($file_size/1024/1024)) MB)"
-                        cp "$PKL_FILE" "actions-data-download/intraday_stock_data_${TARGET_DATE}.pkl"
-                        cp "$PKL_FILE" "actions-data-download/intraday_1m_candles.pkl"
-                        FILES_COPIED=$((FILES_COPIED + 1))
-                        COMMIT_NEEDED=true
-                        break
-                    fi
-                fi
-            done
+            # for PKL_FILE in "$RESULTS_DATA_DIR"/intraday_stock_data_*.pkl "$RESULTS_DATA_DIR"/intraday_1m_candles.pkl; do
+            #     if [ -f "$PKL_FILE" ]; then
+            #         file_size=$(stat -c%s "$PKL_FILE" 2>/dev/null || stat -f%z "$PKL_FILE")
+            #         if [ "$file_size" -gt "$INTRADAY_MIN_SIZE" ]; then
+            #             echo "✅ Found valid intraday pkl: $PKL_FILE ($(($file_size/1024/1024)) MB)"
+            #             cp "$PKL_FILE" "actions-data-download/intraday_stock_data_${TARGET_DATE}.pkl"
+            #             cp "$PKL_FILE" "actions-data-download/intraday_1m_candles.pkl"
+            #             FILES_COPIED=$((FILES_COPIED + 1))
+            #             COMMIT_NEEDED=true
+            #             break
+            #         fi
+            #     fi
+            # done
             
-            # If no intraday pkl, try to generate from local ticks.json as fallback
-            if [ "$FILES_COPIED" -lt 2 ]; then
-                echo "No valid intraday pkl found, trying to generate from local ticks.json..."
-                python3 ../../../pkbrokers/scripts/generate_pkl_from_ticks.py --data-dir "$RESULTS_DATA_DIR" --verbose --interval 'minute' 2>/dev/null || true
+            # # If no intraday pkl, try to generate from local ticks.json as fallback
+            # if [ "$FILES_COPIED" -lt 2 ]; then
+            #     echo "No valid intraday pkl found, trying to generate from local ticks.json..."
+            #     python3 ../../../pkbrokers/scripts/generate_pkl_from_ticks.py --data-dir "$RESULTS_DATA_DIR" --verbose --interval 'minute' 2>/dev/null || true
                 
-                for PKL_FILE in "$RESULTS_DATA_DIR"/intraday_stock_data_*.pkl; do
-                    if [ -f "$PKL_FILE" ]; then
-                        file_size=$(stat -c%s "$PKL_FILE" 2>/dev/null || stat -f%z "$PKL_FILE")
-                        if [ "$file_size" -gt "$INTRADAY_MIN_SIZE" ]; then
-                            echo "✅ Generated valid intraday from local ticks: $PKL_FILE ($(($file_size/1024/1024)) MB)"
-                            cp "$PKL_FILE" "actions-data-download/intraday_stock_data_${TARGET_DATE}.pkl"
-                            cp "$PKL_FILE" "actions-data-download/intraday_1m_candles.pkl"
-                            FILES_COPIED=$((FILES_COPIED + 1))
-                            COMMIT_NEEDED=true
-                            break
-                        fi
-                    fi
-                done
-            fi
+            #     for PKL_FILE in "$RESULTS_DATA_DIR"/intraday_stock_data_*.pkl; do
+            #         if [ -f "$PKL_FILE" ]; then
+            #             file_size=$(stat -c%s "$PKL_FILE" 2>/dev/null || stat -f%z "$PKL_FILE")
+            #             if [ "$file_size" -gt "$INTRADAY_MIN_SIZE" ]; then
+            #                 echo "✅ Generated valid intraday from local ticks: $PKL_FILE ($(($file_size/1024/1024)) MB)"
+            #                 cp "$PKL_FILE" "actions-data-download/intraday_stock_data_${TARGET_DATE}.pkl"
+            #                 cp "$PKL_FILE" "actions-data-download/intraday_1m_candles.pkl"
+            #                 FILES_COPIED=$((FILES_COPIED + 1))
+            #                 COMMIT_NEEDED=true
+            #                 break
+            #             fi
+            #         fi
+            #     done
+            # fi
         else
             # Intraday periods - use local files only
             for PKL_FILE in "$RESULTS_DATA_DIR"/*.pkl; do
