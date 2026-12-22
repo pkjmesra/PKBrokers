@@ -660,6 +660,8 @@ class ZerodhaWebSocketClient:
             kite.sync_instruments(force_fetch=True)
         equities = kite.get_equities(column_names="instrument_token")
         tokens = list(kite.get_instrument_tokens(equities=equities))
+        if BSE_SENSEX[0] not in tokens:
+            tokens.append(BSE_SENSEX[0])
         if not tokens:
             raise RuntimeError("Instrument database contains no NSE EQ instruments")
         self.token_batches = [
