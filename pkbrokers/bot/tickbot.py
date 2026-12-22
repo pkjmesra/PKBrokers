@@ -544,7 +544,7 @@ class PKTickBot:
                         isinstance(dt_timestamp, datetime)
                         and dt_timestamp > PKDateUtilities.currentDateTime()
                     ):
-                        self.logger.warning(
+                        self.logger.debug(
                             "Candle store reported a future tick timestamp; "
                             "showing the timestamp adjusted by the timezone offset"
                         )

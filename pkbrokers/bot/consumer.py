@@ -37,6 +37,7 @@ from PKDevTools.classes.Environment import PKEnvironment
 from telethon import TelegramClient, events
 
 MAX_NETWORK_TIMEOUT = 5 # 5 seconds for network operations
+MAX_FILE_DOWNLOAD_NETWORK_TIMEOUT = 20
 
 class PKTickBotConsumer:
     """Programmatic client to interact with PKTickBot with zip handling"""
@@ -97,7 +98,7 @@ class PKTickBotConsumer:
 
             # Download file
             download_url = f"https://api.telegram.org/file/bot{self.bridge_bot_token}/{file_path_info}"
-            response = requests.get(download_url, stream=True, timeout=MAX_NETWORK_TIMEOUT)
+            response = requests.get(download_url, stream=True, timeout=MAX_FILE_DOWNLOAD_NETWORK_TIMEOUT)
             response.raise_for_status()
 
             with open(file_path, "wb") as f:
@@ -232,7 +233,7 @@ class PKTickBotConsumer:
         return self.send_command("/status")
 
 
-async def get_pktickbot_response_command(command: str = "/ticks"):
+async def get_pktickbot_response_command(command: str = "/ticks", timeout = MAX_NETWORK_TIMEOUT):
     """Enhanced version with better error handling and response parsing"""
     api_id = PKEnvironment().Tel_API_ID
     api_hash = PKEnvironment().Tel_API_Hash
@@ -302,7 +303,7 @@ async def get_pktickbot_response_command(command: str = "/ticks"):
         # Wait for response with timeout
         try:
             # Wait for the response received signal
-            await asyncio.wait_for(response_received.wait(), timeout=MAX_NETWORK_TIMEOUT)
+            await asyncio.wait_for(response_received.wait(), timeout=timeout)
 
             # Get the response from queue
             response = await response_queue.get()
@@ -326,17 +327,17 @@ async def get_pktickbot_response_command(command: str = "/ticks"):
             return response
 
         except asyncio.TimeoutError:
-            log.default_logger().warning(f"⚠️ No response from bot within {MAX_NETWORK_TIMEOUT} seconds for command '{command}'")
+            log.default_logger().warning(f"⚠️ No response from bot within {timeout} seconds for command '{command}'")
             return {
                 "type": "timeout",
-                "content": f"No response from bot within {MAX_NETWORK_TIMEOUT} seconds",
+                "content": f"No response from bot within {timeout} seconds",
                 "success": False,
             }
 
 
-def try_get_command_response_from_bot(command: str = "/ticks"):
+def try_get_command_response_from_bot(command: str = "/ticks", timeout = MAX_NETWORK_TIMEOUT):
     # Run it
-    return asyncio.run(get_pktickbot_response_command(command=command))
+    return asyncio.run(get_pktickbot_response_command(command=command, timeout= timeout))
 
 
 # # encode_session.py (run locally)

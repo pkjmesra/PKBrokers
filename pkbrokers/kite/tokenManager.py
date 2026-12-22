@@ -131,13 +131,13 @@ class TokenManager:
             # No valid token – request from bot
             self.logger.info("Requesting current token from bot...")
             from pkbrokers.bot.orchestrator import orchestrate_consumer
-            token = orchestrate_consumer(command="/token")
+            token = orchestrate_consumer(command="/token", timeout=1)
             token = str(token).strip() if token else None
 
             # If token is invalid (None or too short), ask for a fresh one
             if not self.is_valid_token(token):
                 self.logger.warning("Current token invalid or missing, requesting /refresh_token...")
-                token = orchestrate_consumer(command="/refresh_token")
+                token = orchestrate_consumer(command="/refresh_token",timeout=3)
                 token = str(token).strip() if token else None
 
             if self.is_valid_token(token):

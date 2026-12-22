@@ -60,6 +60,7 @@ WAIT_TIME_SEC_CLOSING_ANOTHER_RUNNING_INSTANCE = 10
 MAX_STALE_SECONDS = 120  # 2 minutes
 MAX_REFRESH_INTERVAL = 60  # 1 minute
 KOLKATA_TZ = pytz.timezone("Asia/Kolkata")
+MAX_NETWORK_TIMEOUT = 5
 
 class StatsCollector:
     """Dedicated process to collect and serve stats"""
@@ -1303,7 +1304,7 @@ def orchestrate():
             logger.info("Data was already received from instance, skipping request")
         else:
             # Request data from running instance
-            response = try_get_command_response_from_bot(command="/request_data")
+            response = try_get_command_response_from_bot(command="/request_data", timeout = MAX_NETWORK_TIMEOUT)
         
         if data_mgr.data_received_from_instance or (response and response.get("success")):
             logger.info("Successfully received data from running instance")
@@ -1411,14 +1412,14 @@ def orchestrate():
     orchestrator.run()
 
 
-def orchestrate_consumer(command: str = "/ticks"):
+def orchestrate_consumer(command: str = "/ticks", timeout = MAX_NETWORK_TIMEOUT):
     from pkbrokers.bot.consumer import try_get_command_response_from_bot
 
     # Programmatic usage with zip handling
     # orchestrator = PKTickOrchestrator(None, None, None, None)
     # consumer = orchestrator.get_consumer()
     # success, json_path = consumer.get_ticks(output_dir=os.path.join(Archiver.get_user_data_dir()))
-    response = try_get_command_response_from_bot(command=command)
+    response = try_get_command_response_from_bot(command=command, timeout = timeout)
     success = response["success"]
     if response["type"] in ["file"]:
         file_name = "ticks.json" if command == "/ticks" else "ticks.db"

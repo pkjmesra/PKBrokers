@@ -493,14 +493,14 @@ def pkkite():
         
         try:
             # Let's try and get the latest ticks file from an existing running bot.
-            orchestrate_consumer(command="/status")
-            orchestrate_consumer(command="/ticks")
+            orchestrate_consumer(command="/status", timeout = 1)
+            orchestrate_consumer(command="/ticks", timeout = 2)
             commit_ticks(file_name="ticks.json")
             
             # Request pkl files from running instance
             try:
                 default_logger().info("Requesting data files from running instance...")
-                orchestrate_consumer(command="/request_data")
+                orchestrate_consumer(command="/request_data", timeout = 3)
                                 
                 data_mgr.data_received_from_instance = True
                 default_logger().info("Received data from running instance")
