@@ -1244,7 +1244,7 @@ class DataSharingManager:
         elif missing_days > 0:
             self.logger.warning(f"⚠️ daily_candles.pkl is missing {missing_days} trading days. Regenerating...")
         else:
-            self.logger.warning(
+            self.logger.debug(
                 "Local daily_candles.pkl is missing or invalid; attempting to seed it "
                 "from the latest dated stock_data PKL on PKScreener before merging "
                 "current candle data."
