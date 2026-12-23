@@ -794,3 +794,10 @@ MIT License - see [LICENSE](LICENSE) file.
 `ZerodhaWebSocketClient` always subscribes to instrument tokens `256265` (NIFTY 50) and `265` (BSE SENSEX),
 regardless of which tokens the caller passes. They are added by `build_token_batches()` and placed in the
 first batch so the 500-instruments-per-connection limit can never push them out.
+
+## Tick pipeline latency notes
+
+- `KiteTokenWatcher._process_ticks` only updates health + the in-memory candle store; JSON/DB persistence runs on a separate `tick-sink` thread so disk/DB back-pressure cannot delay candle (and therefore pkl) freshness.
+- The websocket client enqueues ticks with a non-blocking fast path and only falls back to a thread-pool wait when the queue is full.
+- `DataSharingManager.export_daily_candles_to_pkl` caches the parsed historical pkl for up to an hour, so each refresh no longer re-downloads ~35MB.
+- If *every* instrument is stale, the pkl refresh cannot help: check that websocket ticks are arriving (token valid, no 400/429 rejections).

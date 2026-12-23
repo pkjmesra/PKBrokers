@@ -41,6 +41,7 @@ import os
 import pickle
 import shutil
 import tempfile
+import time as time_module
 import zipfile
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
@@ -1321,7 +1322,13 @@ class DataSharingManager:
                 return df
             
             # First, try to load existing historical data from GitHub
-            if merge_with_historical:
+            # Historical data is immutable intraday: reuse the parsed copy for
+            # up to an hour instead of re-downloading/unpickling ~35MB per refresh.
+            cache = getattr(self, "_historical_daily_cache", None)
+            if merge_with_historical and cache and time_module.time() - cache[0] < 3600 and cache[2] == today_trading_date:
+                data = dict(cache[1])
+                self.logger.info(f"Reusing cached historical pkl ({len(data)} instruments)")
+            elif merge_with_historical:
                 try:
                     self.logger.info("Attempting to download historical pkl from GitHub for merge...")
                     success, historical_path, _ = self.download_from_github(file_type="daily", validate_freshness=False)
@@ -1352,6 +1359,7 @@ class DataSharingManager:
                                 data[symbol] = normalize_to_ist(df_or_dict)
                         
                         self.logger.info(f"Loaded {len(data)} instruments from historical pkl into merge buffer")
+                        self._historical_daily_cache = (time_module.time(), dict(data), today_trading_date)
                     else:
                         self.logger.warning("⚠️ Could not download historical pkl from GitHub - will export only today's candle data")
                 except Exception as he:

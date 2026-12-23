@@ -1789,57 +1789,113 @@ class KiteTokenWatcher:
 
 
             
+    def _sink_ticks(self, sink_queue):
+        """Persist ticks (JSON writer + DB) off the candle-store hot path.
+
+        Slow disk/DB back-pressure used to block the single processing thread
+        for up to 1s per tick, delaying candle-store updates for every
+        instrument. Sinks now drain here so the candle store stays current.
+        """
+        from queue import Full
+
+        while True:
+            tick = sink_queue.get()
+            try:
+                if tick is None:
+                    break
+                try:
+                    tick_dict = self._tick_to_dict(tick)
+                    self.json_writer.add_tick(tick_dict)
+                    if self._db_instance:
+                        try:
+                            self._db_queue.put(tick_dict, timeout=1)
+                        except Full:
+                            self.logger.warning("⚠️ DB queue full; tick not persisted to DB")
+                except Exception as e:
+                    self.logger.error(f"🛑 🛑 🛑 🛑 Tick sink error: {e}")
+            finally:
+                sink_queue.task_done()
+
     def _process_ticks(self):
         """
-        Process ticks in receive order so updates for an instrument cannot race.
+        Process ticks in receive order so candle updates for an instrument cannot race.
+
+        Only the cheap, latency-critical work (health + candle store) runs here.
+        Persistence is handed to a dedicated sink thread via a bounded queue.
         """
+        import queue as std_queue
         from pkbrokers.kite.ticks import Tick
         from queue import Empty
 
-        while True:
-            try:
+        sink_queue = std_queue.Queue(maxsize=OPTIMAL_MAX_QUEUE_SIZE)
+        sink_thread = threading.Thread(
+            target=self._sink_ticks, args=(sink_queue,), daemon=True, name="tick-sink"
+        )
+        sink_thread.start()
+        processed = 0
+        dropped = 0
+        last_drop_log = 0.0
+
+        try:
+            while True:
                 try:
-                    tick = self._watcher_queue.get(timeout=0.05)
-                except Empty:
-                    if self._shutdown_event.is_set():
+                    try:
+                        tick = self._watcher_queue.get(timeout=0.05)
+                    except Empty:
+                        if self._shutdown_event.is_set():
+                            break
+                        continue
+                    except (ValueError, EOFError, OSError):
+                        # Queue closed while consumers still running — shutdown in progress
                         break
-                    continue
-                except (ValueError, EOFError, OSError):
-                    # Queue closed while consumers still running — shutdown in progress
-                    break
 
-                try:
-                    if isinstance(tick, Tick):
-                        if self.health_monitor:
-                            self.health_monitor.record_tick(
-                                tick.instrument_token,
-                                getattr(tick, 'websocket_index', None),
-                                getattr(tick, 'batch_index', None)
+                    try:
+                        if isinstance(tick, Tick):
+                            if self.health_monitor:
+                                self.health_monitor.record_tick(
+                                    tick.instrument_token,
+                                    getattr(tick, 'websocket_index', None),
+                                    getattr(tick, 'batch_index', None)
+                                )
+
+                            self._update_candle_store(tick)
+                            try:
+                                sink_queue.put_nowait(tick)
+                            except std_queue.Full:
+                                dropped += 1
+                                if time.time() - last_drop_log > 60:
+                                    self.logger.warning(
+                                        f"⚠️ Persistence sink saturated; {dropped} ticks not persisted "
+                                        f"(candle store unaffected)"
+                                    )
+                                    last_drop_log = time.time()
+                        else:
+                            self.logger.warning(
+                                f"Skipping invalid tick from WebSocket queue: {type(tick)}"
                             )
+                    finally:
+                        self._watcher_queue.task_done()
 
-                        self._update_candle_store(tick)
-                        tick_dict = self._tick_to_dict(tick)
-                        self.json_writer.add_tick(tick_dict)
-                        if self._db_instance:
-                            self._db_queue.put(tick_dict, timeout=1)
-                    else:
-                        self.logger.warning(
-                            f"Skipping invalid tick from WebSocket queue: {type(tick)}"
-                        )
-                finally:
-                    self._watcher_queue.task_done()
+                    # qsize() on a multiprocessing queue is a syscall; sample it.
+                    processed += 1
+                    if processed % 500 == 0 and self.health_monitor:
+                        qsize = self._watcher_queue.qsize()
+                        if qsize > 20000:
+                            self.health_monitor.signal_queue_backlog(qsize)
 
-                # Optional: monitor queue depth for health
-                qsize = self._watcher_queue.qsize()
-                if qsize > 20000 and self.health_monitor:
-                    self.health_monitor.signal_queue_backlog(qsize)
-
-            except KeyboardInterrupt:
-                self.logger.warning("⚠️ Keyboard interrupt received in processing thread")
-                break
-            except Exception as e:
-                self.logger.error(f"🛑 🛑 🛑 🛑 Unexpected error in tick processing: {e}")
-                continue
+                except KeyboardInterrupt:
+                    self.logger.warning("⚠️ Keyboard interrupt received in processing thread")
+                    break
+                except Exception as e:
+                    self.logger.error(f"🛑 🛑 🛑 🛑 Unexpected error in tick processing: {e}")
+                    continue
+        finally:
+            # Drain persisted ticks, then stop the sink thread.
+            try:
+                sink_queue.put(None, timeout=5)
+                sink_thread.join(timeout=30)
+            except Exception:
+                pass
 
     def _start_client(self):
         client = self.client

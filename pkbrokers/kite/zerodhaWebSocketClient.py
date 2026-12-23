@@ -268,6 +268,15 @@ class WebSocketProcess:
         if self.watcher_queue is None:
             return False
 
+        # Fast path: no thread-pool hop per tick when the queue has room.
+        try:
+            self.watcher_queue.put_nowait(tick)
+            return True
+        except queue.Full:
+            pass
+        except (AttributeError, NotImplementedError):
+            pass
+
         loop = asyncio.get_running_loop()
         while not self._is_stop_requested():
             try:
