@@ -801,3 +801,15 @@ first batch so the 500-instruments-per-connection limit can never push them out.
 - The websocket client enqueues ticks with a non-blocking fast path and only falls back to a thread-pool wait when the queue is full.
 - `DataSharingManager.export_daily_candles_to_pkl` caches the parsed historical pkl for up to an hour, so each refresh no longer re-downloads ~35MB.
 - If *every* instrument is stale, the pkl refresh cannot help: check that websocket ticks are arriving (token valid, no 400/429 rejections).
+
+## Committing pkl files without overwriting branch data
+
+`DataSharingManager.commit_pkl_files` no longer replaces files on `actions-data-download` blindly. For each file it
+downloads the version already on the branch, merges it with the local pkl (`merge_pkl_dicts`) and commits the result:
+
+- symbols are unioned; intraday rows are de-duplicated by timestamp, daily rows by calendar date (local/latest wins);
+- if the branch file cannot be read or merged (HTTP error other than 404, corrupt pickle), that file is skipped rather than overwritten;
+- a 404 (file not on the branch yet) commits the local file as-is.
+
+Consumers downloading the branch therefore see the whole session (from the first tick) instead of only the latest window.
+Intraday files keep at most `MAX_INTRADAY_ROWS` (390) rows per symbol, daily files `MAX_DAILY_ROWS` (251).

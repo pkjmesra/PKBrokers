@@ -1852,6 +1852,85 @@ class DataSharingManager:
             self.logger.error(f"🛑 🛑 🛑 🛑 Error zipping file: {e}")
             return False, None
     
+    def _normalize_frame_to_ist(self, frame):
+        """Return a DataFrame with a tz-aware IST DatetimeIndex, or None if not a frame."""
+        import pandas as pd
+
+        if isinstance(frame, dict) and 'data' in frame and 'columns' in frame:
+            frame = pd.DataFrame(frame['data'], columns=frame['columns'], index=frame.get('index'))
+        if not isinstance(frame, pd.DataFrame):
+            return None
+        frame = frame.copy()
+        frame.index = pd.to_datetime(frame.index)
+        if frame.index.tz is None:
+            frame.index = frame.index.tz_localize(KOLKATA_TZ)
+        else:
+            frame.index = frame.index.tz_convert(KOLKATA_TZ)
+        names = {str(c).lower(): c for c in frame.columns}
+        frame.rename(
+            columns={names[n]: n.title() for n in ('open', 'high', 'low', 'close', 'volume') if n in names},
+            inplace=True,
+        )
+        return frame
+
+    def merge_pkl_dicts(self, remote_data: dict, local_data: dict, is_intraday: bool) -> dict:
+        """
+        Merge two {symbol: DataFrame} pkl payloads without duplicate rows.
+
+        Symbols are unioned. Per symbol, rows are concatenated (remote first, local
+        last so local wins) and de-duplicated: intraday by exact timestamp, daily by
+        calendar date (the daily row for the current day is re-stamped with each
+        tick time, so timestamp equality would leave several rows for one day).
+        """
+        import pandas as pd
+
+        max_rows = MAX_INTRADAY_ROWS if is_intraday else MAX_DAILY_ROWS
+        merged = {}
+        for symbol in list(dict.fromkeys([*remote_data.keys(), *local_data.keys()])):
+            parts = []
+            for source in (remote_data, local_data):
+                frame = self._normalize_frame_to_ist(source.get(symbol))
+                if frame is not None and len(frame.index) > 0:
+                    parts.append(frame)
+            if not parts:
+                continue
+            combined = parts[0] if len(parts) == 1 else pd.concat(parts)
+            # Stable sort keeps remote-before-local order for equal keys.
+            combined = combined.sort_index(kind="stable")
+            if is_intraday:
+                combined = combined[~combined.index.duplicated(keep='last')]
+            else:
+                # Latest timestamp within a calendar day wins.
+                days = combined.index.normalize()
+                combined = combined[~days.duplicated(keep='last')]
+            merged[symbol] = combined.tail(max_rows)
+        return merged
+
+    def merge_pkl_bytes(self, remote_bytes: bytes, local_path: str, is_intraday: bool) -> Optional[bytes]:
+        """
+        Merge the pkl already on the branch (remote_bytes) with the local pkl file.
+
+        Returns pickled merged bytes, or None if either side cannot be read, so the
+        caller can skip the commit instead of overwriting existing data.
+        """
+        try:
+            remote_data = pickle.loads(remote_bytes)
+            with open(local_path, 'rb') as f:
+                local_data = pickle.load(f)
+            if not isinstance(remote_data, dict) or not isinstance(local_data, dict):
+                self.logger.warning("⚠️ pkl payload is not a dict; cannot merge")
+                return None
+            merged = self.merge_pkl_dicts(remote_data, local_data, is_intraday)
+            if not merged:
+                return None
+            self.logger.info(
+                f"Merged pkl: remote={len(remote_data)} local={len(local_data)} -> {len(merged)} instruments"
+            )
+            return pickle.dumps(merged, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception as e:
+            self.logger.error(f"🛑 🛑 🛑 🛑 Error merging pkl data: {e}")
+            return None
+
     def commit_pkl_files(self, branch_name: str = "actions-data-download", candle_store=None, max_stale_seconds: int = MAX_STALE_SECONDS, retry = False) -> bool:
         """
         Commit pkl files to PKScreener's GitHub repository (actions-data-download branch).
@@ -1980,18 +2059,53 @@ class DataSharingManager:
                         self.logger.warning(f"⚠️ File {remote_path} size ({file_size/(1024*1024):.2f} MB) dropped below minimum ({min_size/(1024*1024):.2f} MB) during processing - skipping")
                         continue
                     
-                    # Read file content
-                    with open(local_path, 'rb') as f:
-                        content = base64.b64encode(f.read()).decode('utf-8')
-                    
-                    # Get current file SHA (if exists)
+                    # Get current file SHA (if exists) and merge with what the
+                    # branch already holds so we never overwrite earlier data.
                     sha = None
                     get_url = f"{api_base}/contents/{remote_path}?ref={branch_name}"
                     resp = requests.get(get_url, headers=headers)
+                    remote_exists = False
                     if resp.status_code == 200:
                         sha = resp.json().get('sha')
+                        remote_exists = True
                     elif resp.status_code != 404:
-                        self.logger.warning(f"⚠️ Unexpected response checking {remote_path}: {resp.status_code}")
+                        # Unknown remote state: committing now could clobber data.
+                        self.logger.warning(
+                            f"⚠️ Unexpected response checking {remote_path}: {resp.status_code}; "
+                            f"skipping to avoid overwriting existing data"
+                        )
+                        continue
+
+                    payload = None
+                    if remote_exists:
+                        raw_resp = requests.get(
+                            get_url,
+                            headers={**headers, "Accept": "application/vnd.github.v3.raw"},
+                        )
+                        if raw_resp.status_code != 200:
+                            self.logger.warning(
+                                f"⚠️ Could not download existing {remote_path} "
+                                f"({raw_resp.status_code}); skipping to avoid overwriting it"
+                            )
+                            continue
+                        payload = self.merge_pkl_bytes(
+                            raw_resp.content, local_path, is_intraday=is_intraday
+                        )
+                        if payload is None:
+                            self.logger.warning(
+                                f"⚠️ Could not merge {remote_path} with existing branch data; "
+                                f"skipping to avoid overwriting it"
+                            )
+                            continue
+                    else:
+                        with open(local_path, 'rb') as f:
+                            payload = f.read()
+
+                    file_size = len(payload)
+                    if file_size < min_size:
+                        self.logger.warning(f"⚠️ Merged {remote_path} size ({file_size/(1024*1024):.2f} MB) below minimum - skipping")
+                        continue
+                    content = base64.b64encode(payload).decode('utf-8')
                     
                     # Create/update file
                     put_url = f"{api_base}/contents/{remote_path}"
