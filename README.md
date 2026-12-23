@@ -560,6 +560,11 @@ manager.trigger_history_download_workflow(past_offset=5)  # Fetch last 5 days
 
 See [ARCHITECTURE.md](docs/ARCHITECTURE.md#github-actions-workflows) for detailed workflow documentation.
 
+**Publishing to PKScreener's `actions-data-download` branch**
+
+- Commits happen only on NSE trading days from 09:15 IST until 10 minutes after close (15:40 IST). `DataSharingManager.commit_pkl_files()` and the `w0`/`w-sync` workflows (via `pkbrokers/scripts/branch_sync.py window`) skip otherwise.
+- Syncs never overwrite the branch's data: `branch_sync.py merge-ticks` unions `ticks.json` by instrument (newer `last_updated` wins) and `merge-pkl` appends and de-duplicates rows. If an existing branch file cannot be read or merged, it is left untouched.
+
 ---
 
 ### 9. PKL Generator Script

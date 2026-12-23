@@ -57,6 +57,7 @@ def test_commit_merges_with_remote_and_skips_on_remote_error(monkeypatch):
     monkeypatch.setenv("CI_PAT", "t")
     tmp = tempfile.mkdtemp()
     mgr = DataSharingManager(data_dir=tmp)
+    monkeypatch.setattr(mgr, "is_commit_window_open", lambda *a, **k: True)
     local = {f"S{i}": _frame([_ts(9, 18), _ts(9, 19)], 200) for i in range(3000)}
     remote = {f"S{i}": _frame([_ts(9, 15), _ts(9, 16), _ts(9, 18)], 100) for i in range(3000)}
     with open(mgr.get_intraday_pkl_path(), "wb") as f:
@@ -84,3 +85,63 @@ def test_commit_merges_with_remote_and_skips_on_remote_error(monkeypatch):
          patch.object(requests, "put") as put:
         assert mgr.commit_pkl_files() is False
         put.assert_not_called()
+
+
+# ---- market-window guard and branch_sync helpers ----
+from datetime import datetime as _dt
+
+from pkbrokers.scripts import branch_sync
+
+
+def _ist(y, mo, d, h, m):
+    return IST.localize(_dt(y, mo, d, h, m))
+
+
+def test_commit_window_manager(monkeypatch):
+    mgr = DataSharingManager(data_dir=tempfile.mkdtemp())
+    monkeypatch.setattr(mgr, "is_holiday", lambda d=None: False)
+    assert mgr.is_commit_window_open(_ist(2026, 12, 23, 10, 0))      # Wed
+    assert mgr.is_commit_window_open(_ist(2026, 12, 23, 15, 40))     # +10 min
+    assert not mgr.is_commit_window_open(_ist(2026, 12, 23, 15, 41))
+    assert not mgr.is_commit_window_open(_ist(2026, 12, 23, 9, 14))
+    assert not mgr.is_commit_window_open(_ist(2026, 12, 26, 10, 0))  # Sat
+
+
+def test_commit_skipped_outside_window(monkeypatch):
+    monkeypatch.setenv("CI_PAT", "t")
+    mgr = DataSharingManager(data_dir=tempfile.mkdtemp())
+    monkeypatch.setattr(mgr, "is_commit_window_open", lambda *a, **k: False)
+    with patch("requests.get") as g, patch("requests.put") as p:
+        assert mgr.commit_pkl_files() is False
+        g.assert_not_called()
+        p.assert_not_called()
+
+
+def test_script_window():
+    assert branch_sync.in_publish_window(_ist(2026, 12, 23, 15, 40), is_holiday=False)
+    assert not branch_sync.in_publish_window(_ist(2026, 12, 23, 15, 41), is_holiday=False)
+    assert not branch_sync.in_publish_window(_ist(2026, 12, 23, 10, 0), is_holiday=True)
+    assert not branch_sync.in_publish_window(_ist(2026, 12, 27, 10, 0), is_holiday=False)
+
+
+def test_merge_ticks_appends_and_keeps_newer():
+    old = {"1": {"last_updated": "2026-12-23T10:00:00+05:30", "v": "old"},
+           "2": {"last_updated": "2026-12-23T10:00:00+05:30", "v": "keep"}}
+    new = {"1": {"last_updated": "2026-12-23T10:05:00+05:30", "v": "new"},
+           "3": {"last_updated": "2026-12-23T10:05:00+05:30", "v": "add"}}
+    m = branch_sync.merge_ticks_dicts(old, new)
+    assert set(m) == {"1", "2", "3"} and m["1"]["v"] == "new"
+    stale = branch_sync.merge_ticks_dicts(new, old)
+    assert stale["1"]["v"] == "new"  # older incoming never overwrites newer
+
+
+def test_merge_pkl_file_dedupes_and_never_overwrites_on_corrupt(tmp_path):
+    src, dst = tmp_path / "s.pkl", tmp_path / "d.pkl"
+    pickle.dump({"A": _frame([_ts(9, 17), _ts(9, 18)])}, open(src, "wb"))
+    pickle.dump({"A": _frame([_ts(9, 15), _ts(9, 17)])}, open(dst, "wb"))
+    branch_sync.merge_pkl_files(str(src), str(dst), intraday=True)
+    a = pickle.load(open(dst, "rb"))["A"]
+    assert len(a) == 3 and not a.index.duplicated().any()
+    dst.write_bytes(b"garbage")
+    assert branch_sync.main(["merge-pkl", str(src), str(dst)]) == 2
+    assert dst.read_bytes() == b"garbage"

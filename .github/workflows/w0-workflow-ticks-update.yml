@@ -279,6 +279,12 @@ jobs:
       run: |
         echo "Checking for files to push to PKScreener with size validation..."
 
+        # Never publish outside market hours (+10 minutes after close)
+        if ! python3 pkbrokers/scripts/branch_sync.py window --grace-minutes 10; then
+          echo "⏸️ Outside market hours (+10 min after close) - skipping publish to PKScreener"
+          exit 0
+        fi
+
         if [[ ! "$ARCHIVE_DATE_STR" =~ ^[0-9]{8}$ ]]; then
           echo "Invalid archive date '$ARCHIVE_DATE_STR'; refusing to publish or clean dated files"
           exit 1
@@ -346,9 +352,15 @@ jobs:
                 
                 if [ "$file_size" -gt "$min_size" ]; then
                     echo "  ✅ Non-empty file validation passed ($file_size bytes)"
-                    cp "$src_file" "$dst_path"
-                    FILES_COPIED=$((FILES_COPIED + 1))
-                    return 0
+                    local merge_flags=""
+                    case "$src_file" in *intraday*) merge_flags="--intraday" ;; esac
+                    # Merge (append + de-duplicate) into the branch copy; never overwrite
+                    if python3 pkbrokers/scripts/branch_sync.py merge-pkl "$src_file" "$dst_path" $merge_flags; then
+                        FILES_COPIED=$((FILES_COPIED + 1))
+                        return 0
+                    fi
+                    echo "  ⚠️ Merge failed - leaving branch copy untouched"
+                    return 1
                 else
                     echo "  ⚠️ File is empty ($file_size bytes) - skipping"
                     return 1
@@ -366,9 +378,13 @@ jobs:
             
             if [ "$TICKS_SIZE" -gt "$TICKS_MIN_SIZE" ]; then
                 echo "  ✅ ticks.json size validation passed ($(($TICKS_SIZE/1024/1024)) MB >= 1 MB)"
-                cp "$TICKS_PATH" pkscreener-data/results/Data/ticks.json
-                FILES_COPIED=$((FILES_COPIED + 1))
-                TICKS_COMMITTED=true
+                # Merge into what is already on the branch; never overwrite it
+                if python3 pkbrokers/scripts/branch_sync.py merge-ticks "$TICKS_PATH" pkscreener-data/results/Data/ticks.json; then
+                  FILES_COPIED=$((FILES_COPIED + 1))
+                  TICKS_COMMITTED=true
+                else
+                  echo "  ⚠️ ticks.json merge failed - leaving branch copy untouched"
+                fi
             else
                 echo "  ⚠️ ticks.json size validation FAILED ($(($TICKS_SIZE/1024/1024)) MB < 1 MB) - skipping"
             fi

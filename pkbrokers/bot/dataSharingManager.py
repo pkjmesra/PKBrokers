@@ -78,6 +78,8 @@ MARKET_OPEN_HOUR = 9
 MARKET_OPEN_MINUTE = 15
 MARKET_CLOSE_HOUR = 15
 MARKET_CLOSE_MINUTE = 30
+# Commits to the data branch are allowed until this many minutes after close
+COMMIT_GRACE_MINUTES = 10
 
 # Staleness threshold (seconds)
 MAX_STALE_SECONDS = 300  # 5 minutes
@@ -263,6 +265,17 @@ class DataSharingManager:
             self.logger.error(f"🛑 🛑 🛑 🛑 Error fetching holidays: {e}")
             return []
     
+    def is_commit_window_open(self, now: datetime = None) -> bool:
+        """True on a trading day from market open until COMMIT_GRACE_MINUTES after close."""
+        now = now or datetime.now(KOLKATA_TZ)
+        if not self.is_trading_day(now):
+            return False
+        start = now.replace(hour=MARKET_OPEN_HOUR, minute=MARKET_OPEN_MINUTE, second=0, microsecond=0)
+        end = now.replace(
+            hour=MARKET_CLOSE_HOUR, minute=MARKET_CLOSE_MINUTE, second=0, microsecond=0
+        ) + timedelta(minutes=COMMIT_GRACE_MINUTES)
+        return start <= now <= end
+
     def is_market_about_to_close(self, minutes_before: int = 5) -> bool:
         """
         Check if market is about to close within given minutes.
@@ -1952,6 +1965,12 @@ class DataSharingManager:
             import base64
             import requests
             
+            if not self.is_commit_window_open():
+                self.logger.info(
+                    f"Skipping commit: outside market hours (+{COMMIT_GRACE_MINUTES} min after close)"
+                )
+                return False
+
             # Get GitHub token
             github_token = os.environ.get('CI_PAT') or os.environ.get('GITHUB_TOKEN')
             if not github_token:

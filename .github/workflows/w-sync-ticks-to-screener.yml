@@ -28,9 +28,20 @@ jobs:
       
       - name: Install dependencies
         run: |
-          pip install requests pytz python-telegram-bot==13.15
+          pip install requests pytz python-telegram-bot==13.15 PKDevTools
+      
+      - name: Check publish window (market hours + 10 min)
+        id: window
+        run: |
+          if python3 pkbrokers/scripts/branch_sync.py window --grace-minutes 10; then
+            echo "open=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "open=false" >> "$GITHUB_OUTPUT"
+            echo "Outside market hours - nothing will be synced"
+          fi
       
       - name: Fetch and validate latest published ticks
+        if: steps.window.outputs.open == 'true'
         run: |
           mkdir -p results/Data
           
@@ -99,6 +110,7 @@ jobs:
           PYTHON_SCRIPT
       
       - name: Push ticks to PKScreener
+        if: steps.window.outputs.open == 'true'
         env:
           GH_TOKEN: ${{ secrets.CI_PAT }}
         run: |
@@ -114,7 +126,11 @@ jobs:
           # Copy ticks data if available
           if [ -f "results/Data/ticks.json" ]; then
             mkdir -p pkscreener-data/results/Data
-            cp results/Data/ticks.json pkscreener-data/results/Data/
+            # Merge into the branch copy (union by instrument, newer wins); never overwrite
+            python3 pkbrokers/scripts/branch_sync.py merge-ticks results/Data/ticks.json pkscreener-data/results/Data/ticks.json || {
+              echo "Merge failed; leaving branch ticks.json untouched"
+              exit 1
+            }
             
             # Create metadata
             cat > pkscreener-data/results/Data/sync_metadata.json << EOF
@@ -159,6 +175,7 @@ jobs:
           fi
       
       - name: Trigger PKScreener data publisher
+        if: steps.window.outputs.open == 'true'
         env:
           GH_TOKEN: ${{ secrets.CI_PAT }}
         run: |
