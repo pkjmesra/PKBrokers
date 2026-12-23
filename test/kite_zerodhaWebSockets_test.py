@@ -74,8 +74,11 @@ class TestWebSocketSubscriptions(unittest.TestCase):
             token_batches=[tokens],
         )
 
-        self.assertEqual([len(batch) for batch in client.token_batches], [500] * 12)
-        self.assertEqual(len({token for batch in client.token_batches for token in batch}), 6000)
+        self.assertEqual([len(batch) for batch in client.token_batches], [500] * 12 + [1])
+        all_tokens = {token for batch in client.token_batches for token in batch}
+        # range(6000) already has 265; 256265 is added => 6001 unique.
+        self.assertEqual(len(all_tokens), 6001)
+        self.assertTrue({265, 256265} <= set(client.token_batches[0]))
 
     @patch("PKDevTools.classes.Environment.PKEnvironment")
     def test_start_creates_one_process_for_every_batch_over_3000_instruments(
@@ -95,10 +98,10 @@ class TestWebSocketSubscriptions(unittest.TestCase):
         process_calls = client.mp_context.Process.call_args_list
         self.assertEqual(len(process_calls), 7)
         process_batches = [call.kwargs["args"][0][3] for call in process_calls]
-        self.assertEqual([len(batch) for batch in process_batches], [500] * 6 + [1])
+        self.assertEqual([len(batch) for batch in process_batches], [500] * 6 + [2])
         self.assertEqual(
             {token for batch in process_batches for token in batch},
-            set(range(3001)),
+            set(range(3001)) | {256265},
         )
         self.assertEqual(client.mp_context.Process.return_value.start.call_count, 7)
 
@@ -332,3 +335,18 @@ class TestWebSocketParser(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_build_token_batches_always_includes_indices():
+    from pkbrokers.kite.zerodhaWebSocketClient import (
+        OPTIMAL_TOKEN_BATCH_SIZE,
+        build_token_batches,
+    )
+
+    for src in (None, [], [[1, 2, 3]], [list(range(1000, 1000 + 1200))], [[265, 256265, 5]]):
+        batches = build_token_batches(src)
+        flat = [t for b in batches for t in b]
+        assert 265 in flat and 256265 in flat
+        assert len(flat) == len(set(flat))
+        assert all(len(b) <= OPTIMAL_TOKEN_BATCH_SIZE for b in batches)
+        assert {265, 256265} <= set(batches[0])

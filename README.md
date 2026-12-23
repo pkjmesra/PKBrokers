@@ -787,3 +787,10 @@ MIT License - see [LICENSE](LICENSE) file.
 [After Market]: https://github.com/pkjmesra/pkbrokers/actions/workflows/w9-workflow-download-data.yml
 [OpenSSF-Badge]: https://www.bestpractices.dev/projects/10011/badge
 [OpenSSF-pkbrokers]: https://www.bestpractices.dev/projects/10011
+
+
+## Mandatory index subscriptions
+
+`ZerodhaWebSocketClient` always subscribes to instrument tokens `256265` (NIFTY 50) and `265` (BSE SENSEX),
+regardless of which tokens the caller passes. They are added by `build_token_batches()` and placed in the
+first batch so the 500-instruments-per-connection limit can never push them out.

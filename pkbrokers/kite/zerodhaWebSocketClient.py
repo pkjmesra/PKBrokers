@@ -70,6 +70,34 @@ NETWORK_WAIT_TIME = 5
 GENERAL_WAIT_TIME = 1
 OPTIMAL_TOKEN_BATCH_SIZE = 500  # Kite web sockets reject subscriptions above 500 instruments.
 
+# Indices that must always be subscribed: NIFTY 50 and BSE SENSEX.
+NIFTY_50_TOKEN = 256265
+BSE_SENSEX_TOKEN = 265
+MUST_HAVE_INDEX_TOKENS = (NIFTY_50_TOKEN, BSE_SENSEX_TOKEN)
+
+
+def build_token_batches(token_batches_or_tokens):
+    """Flatten, de-duplicate and batch tokens, always including the mandatory indices.
+
+    Index tokens are placed first so they land in the first batch and are never
+    pushed out by the per-connection instrument limit.
+    """
+    items = list(token_batches_or_tokens or [])
+    flat = []
+    for item in items:
+        if isinstance(item, (list, tuple, set)):
+            flat.extend(item)
+        else:
+            flat.append(item)
+    tokens = list(dict.fromkeys(
+        [*MUST_HAVE_INDEX_TOKENS, *(int(t) for t in flat)]
+    ))
+    return [
+        tokens[i : i + OPTIMAL_TOKEN_BATCH_SIZE]
+        for i in range(0, len(tokens), OPTIMAL_TOKEN_BATCH_SIZE)
+    ]
+
+
 # At module level in zerodhaWebSocketClient.py
 def _global_token_refresh_callback(refresh_lock, shared_token, current_token):
     """Refresh once across workers and share the new token with sibling processes."""
@@ -592,13 +620,7 @@ class ZerodhaWebSocketClient:
         self.shared_token = self.mp_context.Array("c", 8192)
 
         self.db_conn = db_conn
-        tokens = list(dict.fromkeys(
-            int(token) for batch in (token_batches or []) for token in batch
-        ))
-        self.token_batches = [
-            tokens[i : i + OPTIMAL_TOKEN_BATCH_SIZE]
-            for i in range(0, len(tokens), OPTIMAL_TOKEN_BATCH_SIZE)
-        ]
+        self.token_batches = build_token_batches(token_batches)
         self.ws_processes = []
         self._stop_requested = False
         self.token_refresh_callback = _global_token_refresh_callback
@@ -660,18 +682,9 @@ class ZerodhaWebSocketClient:
             kite.sync_instruments(force_fetch=True)
         equities = kite.get_equities(column_names="instrument_token")
         tokens = list(kite.get_instrument_tokens(equities=equities))
-        NIFTY_50 = 256265
-        BSE_SENSEX = 265
-        MUST_INDICES = [NIFTY_50, BSE_SENSEX]
-        for index in MUST_INDICES:
-            if index not in tokens:
-                tokens.append(index)
         if not tokens:
             raise RuntimeError("Instrument database contains no NSE EQ instruments")
-        self.token_batches = [
-            tokens[i : i + OPTIMAL_TOKEN_BATCH_SIZE]
-            for i in range(0, len(tokens), OPTIMAL_TOKEN_BATCH_SIZE)
-        ]
+        self.token_batches = build_token_batches([tokens])
 
 
 
