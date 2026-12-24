@@ -1743,6 +1743,106 @@ class InstrumentDataManager:
         db_symbols = self._get_trading_intruments_from_db(column="tradingsymbol")
         return list(set(db_symbols) - set(saved_symbols))
     
+    BACKFILL_HISTORY_DAYS = 365
+    BACKFILL_MAX_SYMBOLS = 300
+
+    @staticmethod
+    def _base_symbol(tradingsymbol: str) -> str:
+        """Strip NSE series suffixes (-BE/-BZ) from a trading symbol."""
+        return tradingsymbol.replace("-BE", "").replace("-BZ", "")
+
+    def _get_missing_symbol_tokens(self) -> Dict[str, int]:
+        """
+        Return {tradingsymbol: instrument_token} for instruments that have no
+        data in the pickle. A series variant (e.g. ``AAKASH-BE``) is not
+        considered missing when its base symbol (``AAKASH``) is already present.
+        """
+        saved = set(self.pickle_data.keys()) if self.pickle_data else set()
+        saved_bases = {self._base_symbol(s) for s in saved}
+        if not self._connect_to_database():
+            return {}
+        cursor = self.db_conn.cursor()
+        cursor.execute("SELECT tradingsymbol, instrument_token FROM instruments")
+        missing = {}
+        for symbol, token in cursor.fetchall():
+            if symbol in saved or self._base_symbol(symbol) in saved_bases:
+                continue
+            missing[symbol] = token
+        return missing
+
+    def _candles_to_symbol_format(self, history: Dict, token_to_symbol: Dict[int, str]) -> Dict:
+        """
+        Convert ``KiteTickerHistory.get_multiple_instruments_history`` output
+        ({token: {"status", "data": {"candles": [[ts,o,h,l,c,v,oi], ...]}}}) into the
+        ``{symbol: {timestamp: {open, high, low, close, volume}}}`` format that
+        ``_update_pickle_file`` expects. Failed/empty results are skipped.
+        """
+        converted = {}
+        for token, result in (history or {}).items():
+            symbol = token_to_symbol.get(token)
+            if not symbol or not isinstance(result, dict) or result.get("status") != "success":
+                continue
+            candles = (result.get("data") or {}).get("candles") or []
+            rows = {}
+            for candle in candles:
+                try:
+                    ts = pd.Timestamp(candle[0])
+                    if ts.tzinfo is None:
+                        ts = ts.tz_localize("Asia/Kolkata")
+                    rows[ts.isoformat()] = {
+                        "open": float(candle[1]),
+                        "high": float(candle[2]),
+                        "low": float(candle[3]),
+                        "close": float(candle[4]),
+                        "volume": int(candle[5]) if candle[5] is not None else 0,
+                    }
+                except (ValueError, TypeError, IndexError):
+                    continue
+            if rows:
+                converted[symbol] = rows
+        return converted
+
+    def _backfill_missing_symbols(self) -> int:
+        """
+        Fetch about a year of daily candles for instruments that are missing from
+        the pickle and merge them in. Returns the number of symbols backfilled.
+        Never raises: any failure (e.g. no Kite auth) just leaves the pickle as is.
+        """
+        try:
+            missing = self._get_missing_symbol_tokens()
+            if not missing:
+                return 0
+            if len(missing) > self.BACKFILL_MAX_SYMBOLS:
+                self.logger.warning(
+                    f"{len(missing)} symbols missing; backfilling only the first {self.BACKFILL_MAX_SYMBOLS}"
+                )
+            symbols = sorted(missing)[: self.BACKFILL_MAX_SYMBOLS]
+            token_to_symbol = {missing[s]: s for s in symbols}
+
+            from pkbrokers.kite.instrumentHistory import KiteTickerHistory
+
+            end_date = datetime.now()
+            start_date = end_date - timedelta(days=self.BACKFILL_HISTORY_DAYS)
+            history = KiteTickerHistory().get_multiple_instruments_history(
+                instruments=list(token_to_symbol.keys()),
+                from_date=self._format_date(start_date),
+                to_date=self._format_date(end_date),
+                interval="day",
+            )
+            converted = self._candles_to_symbol_format(history, token_to_symbol)
+            if converted:
+                self._update_pickle_file(converted)
+            self.logger.info(
+                f"Backfilled {len(converted)} of {len(symbols)} missing symbols: {sorted(converted)}"
+            )
+            skipped = sorted(set(symbols) - set(converted))
+            if skipped:
+                self.logger.warning(f"No history could be fetched for: {skipped}")
+            return len(converted)
+        except Exception as e:
+            self.logger.error(f"Backfill of missing symbols failed: {e}")
+            return 0
+
     def _get_trading_intruments(self) -> List[int]:
         """
         Retrieve list of trading symbols from available data sources.
@@ -2139,18 +2239,16 @@ class InstrumentDataManager:
                     self.logger.debug(f"Updated with {len(ticks_data)} records from ticks.json")
                 self._update_local_sqlite_from_ticks()
 
-        if fetch_kite:
-            # Try Kite API first
-            kite_data = self._get_recent_data_from_kite(start_datetime)
-            if kite_data:
-                incremental_data.update(kite_data)
-                self.logger.debug(f"Added {len(kite_data)} symbols from Kite API")
-        else:
-            try:
-                missing_symbols = self._get_missing_tradingsymbols()
-                if len(missing_symbols) > 0:
-                    self.logger.error(f"🛑 🛑 🛑 🛑 Symbols found missing from pkl file but present in DB: {missing_symbols}. You may wish to enable 'fetch_kite' in instrumentDataManager.execute().")
-            except Exception as e:
-                self.logger.error(f"🛑 🛑 🛑 🛑 Error while trying to find missing symbols:{e}")
+        # Symbols present in the instruments table but absent from the pickle can
+        # never be screened downstream. Backfill them (only when allowed to call Kite).
+        try:
+            missing_symbols = self._get_missing_tradingsymbols()
+            if missing_symbols:
+                if fetch_kite:
+                    self._backfill_missing_symbols()
+                else:
+                    self.logger.error(f"Symbols found missing from pkl file but present in DB: {missing_symbols}. You may wish to enable 'fetch_kite' in instrumentDataManager.execute().")
+        except Exception as e:
+            self.logger.error(f"Error while trying to find/backfill missing symbols:{e}")
         self.logger.debug("Data synchronization process completed")
         return self.pickle_data is not None
