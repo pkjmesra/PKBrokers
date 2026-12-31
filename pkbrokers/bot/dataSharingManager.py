@@ -2060,6 +2060,7 @@ class DataSharingManager:
 
     def _validate_intraday_pkl_dict(self, data: dict) -> Tuple[bool, str]:
         """Validate that an intraday pkl dict has enough instruments and candle depth."""
+        import pandas as pd
         if not isinstance(data, dict) or len(data) < INTRADAY_MIN_INSTRUMENTS:
             count = len(data) if isinstance(data, dict) else 0
             return False, f"instrument count {count} < {INTRADAY_MIN_INSTRUMENTS}"
