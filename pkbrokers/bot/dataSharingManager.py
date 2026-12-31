@@ -88,7 +88,10 @@ SECONDS_IN_1_MINUTE = 60  # 60 seconds
 
 # Define minimum file sizes (in bytes)
 DAILY_PKL_MIN_SIZE = 20 * 1024 * 1024  # 20 MB
-INTRADAY_PKL_MIN_SIZE = 0.1 * 1024 * 1024  # 0.1 MB
+INTRADAY_PKL_MIN_SIZE = 5 * 1024 * 1024  # 5 MB
+INTRADAY_MIN_INSTRUMENTS = 500
+INTRADAY_MIN_ROWS_PER_INSTRUMENT = 10
+
 
 # Holiday cache
 _holiday_cache: Optional[Dict[str, List[str]]] = None
@@ -448,6 +451,117 @@ class DataSharingManager:
         return daily_refreshed, intraday_refreshed
     
     def download_from_github(self, file_type: str = "daily", validate_freshness: bool = True, 
+                            candle_store=None, max_stale_seconds: int = MAX_STALE_SECONDS) -> Tuple[bool, Optional[str], int]:
+        """
+        Download pkl file from GitHub actions-data-download branch.
+        Prefers encrypted .pkl.enc artifacts (decrypted locally for CandleStore)
+        and falls back to legacy plaintext .pkl files if unavailable.
+        """
+        enc_ok, enc_path, enc_stale = self._download_encrypted_from_github(
+            file_type=file_type,
+            validate_freshness=validate_freshness,
+            candle_store=candle_store,
+            max_stale_seconds=max_stale_seconds,
+        )
+        if enc_ok:
+            return True, enc_path, enc_stale
+        return self._download_plaintext_from_github(
+            file_type=file_type,
+            validate_freshness=validate_freshness,
+            candle_store=candle_store,
+            max_stale_seconds=max_stale_seconds,
+        )
+
+    def _download_encrypted_from_github(
+        self,
+        file_type: str = "daily",
+        validate_freshness: bool = True,
+        candle_store=None,
+        max_stale_seconds: int = MAX_STALE_SECONDS,
+    ) -> Tuple[bool, Optional[str], int]:
+        """Download and decrypt .pkl.enc market data from actions-data-download."""
+        try:
+            from PKDevTools.classes.DBManager import DBManager
+            from PKDevTools.classes.PKDataCrypto import PKDataCrypto
+
+            output_path = self.get_daily_pkl_path() if file_type == "daily" else self.get_intraday_pkl_path()
+            base_url = f"{PKSCREENER_RAW_BASE}/{ACTIONS_DATA_BRANCH}/actions-data-download"
+            mr = requests.get(f"{base_url}/data_manifest.json", timeout=MAX_NETWORK_TIMEOUT)
+            if mr.status_code != 200:
+                return False, None, 0
+            manifest = mr.json()
+            latest_date = manifest.get("latest_date", "")
+            target_dmy = manifest.get("target_date_dmy", "")
+            if not latest_date:
+                return False, None, 0
+
+            keys = DBManager().getDataKeys(latest_date) or {}
+            base_key = keys.get("baseKey")
+            paid_key = keys.get("paidKey")
+
+            if file_type == "daily":
+                if not base_key:
+                    return False, None, 0
+                base_resp = requests.get(f"{base_url}/{manifest['base_file']}", timeout=60)
+                if base_resp.status_code != 200 or len(base_resp.content) <= 64:
+                    return False, None, 0
+                data = PKDataCrypto.decryptPickle(
+                    base_resp.content, base_key, aad=f"{latest_date}:base".encode("utf-8")
+                )
+                if paid_key and manifest.get("delta_file"):
+                    delta_resp = requests.get(f"{base_url}/{manifest['delta_file']}", timeout=60)
+                    if delta_resp.status_code == 200 and len(delta_resp.content) > 64:
+                        delta_dict = PKDataCrypto.decryptPickle(
+                            delta_resp.content, paid_key, aad=f"{latest_date}:delta".encode("utf-8")
+                        )
+                        data = PKDataCrypto.mergeBaseAndDelta(data, delta_dict)
+            else:
+                if not paid_key:
+                    return False, None, 0
+                blob = b""
+                for candidate in (f"intraday_stock_data_{target_dmy}.pkl.enc", "intraday_1m_candles.pkl.enc"):
+                    resp = requests.get(f"{base_url}/{candidate}", timeout=60)
+                    if resp.status_code == 200 and len(resp.content) > 64:
+                        blob = resp.content
+                        break
+                if not blob:
+                    return False, None, 0
+                raw = PKDataCrypto.decryptBytes(
+                    blob, paid_key, aad=f"{latest_date}:intraday:minute".encode("utf-8")
+                )
+                data = pickle.loads(raw)
+
+            if not isinstance(data, dict) or not data:
+                return False, None, 0
+
+            temp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode='wb', dir=self.data_dir, prefix='.pkl-enc-download-', suffix='.tmp', delete=False
+                ) as temp_file:
+                    temp_path = temp_file.name
+                    pickle.dump(data, temp_file, protocol=pickle.HIGHEST_PROTOCOL)
+                os.replace(temp_path, output_path)
+                temp_path = None
+            finally:
+                if temp_path and os.path.exists(temp_path):
+                    os.unlink(temp_path)
+
+            self.logger.info(
+                f"Downloaded and decrypted {file_type} .pkl.enc from GitHub ({len(data)} instruments)"
+            )
+            stale_seconds = 0
+            if validate_freshness and candle_store and file_type == "daily":
+                is_fresh, _, missing_days, _, _, stale_seconds = self.validate_pkl_freshness(output_path)
+                if not is_fresh and (missing_days > 0 or stale_seconds > max_stale_seconds):
+                    self.export_daily_candles_to_pkl(candle_store, merge_with_historical=True)
+                    _, _, _, _, _, stale_seconds = self.validate_pkl_freshness(output_path)
+            return True, output_path, stale_seconds
+        except Exception as e:
+            self.logger.debug(f"Encrypted GitHub download unavailable for {file_type}: {e}")
+            return False, None, 0
+
+    def _download_plaintext_from_github(self, file_type: str = "daily", validate_freshness: bool = True,
                             candle_store=None, max_stale_seconds: int = MAX_STALE_SECONDS) -> Tuple[bool, Optional[str], int]:
         """
         Download pkl file from GitHub actions-data-download branch.
@@ -1944,27 +2058,92 @@ class DataSharingManager:
             self.logger.error(f"🛑 🛑 🛑 🛑 Error merging pkl data: {e}")
             return None
 
+    def _validate_intraday_pkl_dict(self, data: dict) -> Tuple[bool, str]:
+        """Validate that an intraday pkl dict has enough instruments and candle depth."""
+        if not isinstance(data, dict) or len(data) < INTRADAY_MIN_INSTRUMENTS:
+            count = len(data) if isinstance(data, dict) else 0
+            return False, f"instrument count {count} < {INTRADAY_MIN_INSTRUMENTS}"
+        max_rows = 0
+        for v in data.values():
+            if isinstance(v, pd.DataFrame):
+                rows = len(v)
+            elif isinstance(v, dict):
+                rows = len(v.get("data", []))
+            else:
+                rows = 0
+            if rows > max_rows:
+                max_rows = rows
+                if max_rows >= INTRADAY_MIN_ROWS_PER_INSTRUMENT:
+                    break
+        if max_rows < INTRADAY_MIN_ROWS_PER_INSTRUMENT:
+            return False, f"max rows per instrument {max_rows} < {INTRADAY_MIN_ROWS_PER_INSTRUMENT}"
+        return True, f"{len(data)} instruments, max_rows>={max_rows}"
+
+    def _fetch_remote_github_file(self, api_base: str, branch_name: str, headers: dict, remote_path: str) -> Tuple[Optional[str], Optional[bytes], int]:
+        """Return (sha, raw_bytes, status_code) for a file on GitHub without overwriting."""
+        get_url = f"{api_base}/contents/{remote_path}?ref={branch_name}"
+        resp = requests.get(get_url, headers=headers, timeout=30)
+        if resp.status_code == 404:
+            return None, None, 404
+        if resp.status_code != 200:
+            return None, None, resp.status_code
+        sha = resp.json().get("sha")
+        raw_resp = requests.get(
+            get_url,
+            headers={**headers, "Accept": "application/vnd.github.v3.raw"},
+            timeout=60,
+        )
+        if raw_resp.status_code != 200:
+            return sha, None, raw_resp.status_code
+        return sha, raw_resp.content, 200
+
+    def _put_github_file(self, api_base: str, branch_name: str, headers: dict, remote_path: str, payload: bytes, commit_msg: str) -> bool:
+        """Create or update a file on GitHub via Contents API (fetches latest SHA first)."""
+        import base64
+        get_url = f"{api_base}/contents/{remote_path}?ref={branch_name}"
+        resp = requests.get(get_url, headers=headers, timeout=30)
+        sha = None
+        if resp.status_code == 200:
+            sha = resp.json().get("sha")
+        elif resp.status_code != 404:
+            self.logger.warning(f"⚠️ Unexpected response checking {remote_path}: {resp.status_code}; skipping")
+            return False
+
+        put_url = f"{api_base}/contents/{remote_path}"
+        data = {
+            "message": commit_msg,
+            "content": base64.b64encode(payload).decode("utf-8"),
+            "branch": branch_name,
+        }
+        if sha:
+            data["sha"] = sha
+        put_resp = requests.put(put_url, headers=headers, json=data, timeout=90)
+        if put_resp.status_code in (200, 201):
+            self.logger.info(
+                f"✅ Committed {remote_path} ({len(payload)/(1024*1024):.2f} MB) to PKScreener/{branch_name}"
+            )
+            return True
+        self.logger.warning(
+            f"⚠️ Failed to commit {remote_path}: {put_resp.status_code} {put_resp.text[:200]}"
+        )
+        return False
+
     def commit_pkl_files(self, branch_name: str = "actions-data-download", candle_store=None, max_stale_seconds: int = MAX_STALE_SECONDS, retry = False) -> bool:
+
         """
-        Commit pkl files to PKScreener's GitHub repository (actions-data-download branch).
-        
+        Commit encrypted .pkl.enc market data files to PKScreener's GitHub repository
+        (actions-data-download branch). Never commits plaintext .pkl files.
+
         Ensures data is fresh before committing by refreshing if needed.
-        
-        Uses GitHub API to commit across repositories.
-        
-        Args:
-            branch_name: Branch to commit to
-            candle_store: If provided, refresh stale data before commit
-            max_stale_seconds: Maximum allowed staleness before refresh
-            
-        Returns:
-            True if commit was successful
         """
         try:
             from PKDevTools.classes.PKDateUtilities import PKDateUtilities
-            import base64
-            import requests
-            
+            from PKDevTools.classes.PKDataCrypto import PKDataCrypto
+            from pkbrokers.scripts.encrypt_market_data import (
+                _dmy_to_ymd,
+                encrypt_day_pkl,
+                get_or_create_daily_keys,
+            )            
             if not self.is_commit_window_open():
                 self.logger.info(
                     f"Skipping commit: outside market hours (+{COMMIT_GRACE_MINUTES} min after close)"
@@ -1983,184 +2162,172 @@ class DataSharingManager:
                 daily_refreshed, intraday_refreshed = self.ensure_data_freshness(candle_store, max_stale_seconds)
                 if daily_refreshed or intraday_refreshed:
                     self.logger.info(f"Data refreshed before commit - Daily: {daily_refreshed}, Intraday: {intraday_refreshed}")
-            
-            files_to_commit = []
             from PKDevTools.classes import Archiver
             _ , cache_file_name = Archiver.afterMarketStockDataExists()
             today_suffix = cache_file_name.replace(".pkl", "").replace("stock_data_", "")
-            
-            # Check for daily pkl with size validation
-            daily_pkl = self.get_daily_pkl_path()
-            if os.path.exists(daily_pkl):
-                file_size = os.path.getsize(daily_pkl)
-                if file_size >= DAILY_PKL_MIN_SIZE:
-                    files_to_commit.append((daily_pkl, f"actions-data-download/stock_data_{today_suffix}.pkl"))
-                    files_to_commit.append((daily_pkl, "actions-data-download/daily_candles.pkl"))
-                    self.logger.debug(f"Daily pkl size: {file_size/(1024*1024):.2f} MB - ✓ Valid")
-                else:
-                    self.logger.warning(f"⚠️ Daily pkl size ({file_size/(1024*1024):.2f} MB) below minimum ({DAILY_PKL_MIN_SIZE/(1024*1024):.0f} MB) - skipping")
-            
-            # Check for intraday pkl with size validation
-            intraday_pkl = self.get_intraday_pkl_path()
-            if os.path.exists(intraday_pkl):
-                file_size = os.path.getsize(intraday_pkl)
-                if file_size >= INTRADAY_PKL_MIN_SIZE:
-                    files_to_commit.append((intraday_pkl, f"actions-data-download/intraday_stock_data_{today_suffix}.pkl"))
-                    files_to_commit.append((intraday_pkl, "actions-data-download/intraday_1m_candles.pkl"))
-                    self.logger.debug(f"Intraday pkl size: {file_size/(1024*1024):.2f} MB - ✓ Valid")
-                else:
-                    self.logger.warning(f"⚠️ Intraday pkl size ({file_size/(1024*1024):.2f} MB) below minimum ({INTRADAY_PKL_MIN_SIZE/(1024*1024):.0f} MB) - skipping")
-            
-            # Check for date-suffixed daily pkl with size validation
-            dated_daily = os.path.join(self.data_dir, f"stock_data_{today_suffix}.pkl")
-            if os.path.exists(dated_daily) and dated_daily != daily_pkl:
-                file_size = os.path.getsize(dated_daily)
-                if file_size >= DAILY_PKL_MIN_SIZE:
-                    files_to_commit.append((dated_daily, f"actions-data-download/stock_data_{today_suffix}.pkl"))
-                    self.logger.debug(f"Dated daily pkl size: {file_size/(1024*1024):.2f} MB - ✓ Valid")
-                else:
-                    self.logger.warning(f"⚠️ Dated daily pkl size ({file_size/(1024*1024):.2f} MB) below minimum ({DAILY_PKL_MIN_SIZE/(1024*1024):.0f} MB) - skipping")
-            
-            # Check for date-suffixed intraday pkl with size validation
-            dated_intraday = os.path.join(self.data_dir, f"intraday_stock_data_{today_suffix}.pkl")
-            if os.path.exists(dated_intraday) and dated_intraday != intraday_pkl:
-                file_size = os.path.getsize(dated_intraday)
-                if file_size >= INTRADAY_PKL_MIN_SIZE:
-                    files_to_commit.append((dated_intraday, f"actions-data-download/intraday_stock_data_{today_suffix}.pkl"))
-                    self.logger.debug(f"Dated intraday pkl size: {file_size/(1024*1024):.2f} MB - ✓ Valid")
-                else:
-                    self.logger.warning(f"⚠️ Dated intraday pkl size ({file_size/(1024*1024):.2f} MB) below minimum ({INTRADAY_PKL_MIN_SIZE/(1024*1024):.0f} MB) - skipping")
-            
-            if not files_to_commit:
-                self.logger.warning("⚠️ No valid pkl files to commit (all files below size thresholds or missing)")
+            key_date_ymd = _dmy_to_ymd(today_suffix)
+
+            # Fail closed: never commit plaintext .pkl if daily DEKs are unavailable
+            try:
+                keys = get_or_create_daily_keys(key_date_ymd)
+            except Exception as key_err:
+                self.logger.error(
+                    f"🛑 Could not resolve daily encryption keys for {key_date_ymd}: {key_err}; "
+                    "skipping commit (will not push plaintext .pkl)"
+                )
                 return False
-            
-            # Remove duplicate remote paths (keep first occurrence)
-            unique_files = {}
-            for local_path, remote_path in files_to_commit:
-                if remote_path not in unique_files:
-                    unique_files[remote_path] = local_path
-            
-            files_to_commit = [(local_path, remote_path) for remote_path, local_path in unique_files.items()]
-            
-            self.logger.info(f"Preparing to commit {len(files_to_commit)} unique files after size validation")
-            
-            # Use GitHub API to commit to PKScreener repo
+
             headers = {
                 "Authorization": f"token {github_token}",
-                "Accept": "application/vnd.github.v3+json"
+                "Accept": "application/vnd.github.v3+json",
             }
             
             repo = "pkjmesra/PKScreener"
             api_base = f"https://api.github.com/repos/{repo}"
-            
             committed_files = []
-            for local_path, remote_path in files_to_commit:
+            # --- 1. Daily encrypted Base + Delta + data_manifest.json ---
+            daily_candidates = [
+                self.get_daily_pkl_path(),
+                os.path.join(self.data_dir, f"stock_data_{today_suffix}.pkl"),
+            ]
+            daily_src = next(
+                (p for p in daily_candidates if os.path.exists(p) and os.path.getsize(p) >= DAILY_PKL_MIN_SIZE),
+                None,
+            )
+            if daily_src:
                 try:
-                    # Double-check file size before committing
-                    file_size = os.path.getsize(local_path)
-                    is_intraday = 'intraday' in remote_path
-                    is_daily = not is_intraday and (
-                        'daily' in remote_path or 'stock_data' in remote_path
+                    with open(daily_src, "rb") as f:
+                        local_daily = pickle.load(f)
+                    # Merge with existing encrypted remote daily data if present
+                    base_remote = f"actions-data-download/stock_data_base_{today_suffix}.pkl.enc"
+                    delta_remote = f"actions-data-download/stock_data_delta_{today_suffix}.pkl.enc"
+                    _, remote_base_bytes, base_status = self._fetch_remote_github_file(
+                        api_base, branch_name, headers, base_remote
                     )
-
-                    if is_intraday:
-                        min_size = INTRADAY_PKL_MIN_SIZE
-                    elif is_daily:
-                        min_size = DAILY_PKL_MIN_SIZE
-                    else:
-                        self.logger.warning(
-                            f"Skipping PKL with unrecognized data type: {remote_path}"
+                    if base_status == 200 and remote_base_bytes:
+                        remote_daily = PKDataCrypto.decryptPickle(
+                            remote_base_bytes, keys["baseKey"], aad=f"{key_date_ymd}:base".encode("utf-8")
                         )
-                        continue
-                    
-                    if file_size < min_size:
-                        self.logger.warning(f"⚠️ File {remote_path} size ({file_size/(1024*1024):.2f} MB) dropped below minimum ({min_size/(1024*1024):.2f} MB) during processing - skipping")
-                        continue
-                    
-                    # Get current file SHA (if exists) and merge with what the
-                    # branch already holds so we never overwrite earlier data.
-                    sha = None
-                    get_url = f"{api_base}/contents/{remote_path}?ref={branch_name}"
-                    resp = requests.get(get_url, headers=headers)
-                    remote_exists = False
-                    if resp.status_code == 200:
-                        sha = resp.json().get('sha')
-                        remote_exists = True
-                    elif resp.status_code != 404:
-                        # Unknown remote state: committing now could clobber data.
-                        self.logger.warning(
-                            f"⚠️ Unexpected response checking {remote_path}: {resp.status_code}; "
-                            f"skipping to avoid overwriting existing data"
+                        _, remote_delta_bytes, delta_status = self._fetch_remote_github_file(
+                            api_base, branch_name, headers, delta_remote
                         )
-                        continue
-
-                    payload = None
-                    if remote_exists:
-                        raw_resp = requests.get(
-                            get_url,
-                            headers={**headers, "Accept": "application/vnd.github.v3.raw"},
-                        )
-                        if raw_resp.status_code != 200:
-                            self.logger.warning(
-                                f"⚠️ Could not download existing {remote_path} "
-                                f"({raw_resp.status_code}); skipping to avoid overwriting it"
+                        if delta_status == 200 and remote_delta_bytes:
+                            remote_delta = PKDataCrypto.decryptPickle(
+                                remote_delta_bytes, keys["paidKey"], aad=f"{key_date_ymd}:delta".encode("utf-8")
                             )
-                            continue
-                        payload = self.merge_pkl_bytes(
-                            raw_resp.content, local_path, is_intraday=is_intraday
+                            remote_daily = PKDataCrypto.mergeBaseAndDelta(remote_daily, remote_delta)
+                        local_daily = self.merge_pkl_dicts(remote_daily, local_daily, is_intraday=False)
+                    elif base_status not in (200, 404):
+                        self.logger.warning(
+                            f"⚠️ Unexpected status {base_status} checking {base_remote}; skipping daily commit"
                         )
-                        if payload is None:
-                            self.logger.warning(
-                                f"⚠️ Could not merge {remote_path} with existing branch data; "
-                                f"skipping to avoid overwriting it"
-                            )
-                            continue
-                    else:
-                        with open(local_path, 'rb') as f:
-                            payload = f.read()
+                        local_daily = None
 
-                    file_size = len(payload)
-                    if file_size < min_size:
-                        self.logger.warning(f"⚠️ Merged {remote_path} size ({file_size/(1024*1024):.2f} MB) below minimum - skipping")
-                        continue
-                    content = base64.b64encode(payload).decode('utf-8')
-                    
-                    # Create/update file
-                    put_url = f"{api_base}/contents/{remote_path}"
-                    commit_msg = f"[DataSharingManager] Update {os.path.basename(remote_path)} - {PKDateUtilities.currentDateTime()}"
-                    
-                    data = {
-                        "message": commit_msg,
-                        "content": content,
-                        "branch": branch_name
-                    }
-                    if sha:
-                        data["sha"] = sha
-                    
-                    resp = requests.put(put_url, headers=headers, json=data)
-                    
-                    if resp.status_code in [200, 201]:
-                        self.logger.info(f"✅ Committed {remote_path} ({file_size/(1024*1024):.2f} MB) to PKScreener/{branch_name}")
-                        committed_files.append(remote_path)
-                    else:
-                        self.logger.warning(f"⚠️ Failed to commit {remote_path}: {resp.status_code} {resp.text[:200]}")
-                        if not retry:
-                            self.logger.info(f"Retrying to commit into {branch_name}!")
-                            return self.commit_pkl_files(branch_name=branch_name, 
-                                                         candle_store=candle_store,
-                                                         max_stale_seconds=max_stale_seconds,
-                                                         retry=True)
-                # except urllib3.exceptions.ProtocolError:
-                #     pass
+                    if isinstance(local_daily, dict) and local_daily:
+                        with tempfile.TemporaryDirectory(prefix="dsm-daily-enc-") as tmpdir:
+                            merged_pkl = os.path.join(tmpdir, f"stock_data_{today_suffix}.pkl")
+                            with open(merged_pkl, "wb") as f:
+                                pickle.dump(local_daily, f, protocol=pickle.HIGHEST_PROTOCOL)
+                            if os.path.getsize(merged_pkl) >= DAILY_PKL_MIN_SIZE:
+                                enc_dir = os.path.join(tmpdir, "enc")
+                                manifest = encrypt_day_pkl(merged_pkl, enc_dir, today_suffix)
+                                for fname in (
+                                    manifest["base_file"],
+                                    manifest["generic_base_file"],
+                                    manifest["delta_file"],
+                                    manifest["generic_delta_file"],
+                                    "data_manifest.json",
+                                ):
+                                    fpath = os.path.join(enc_dir, fname)
+                                    with open(fpath, "rb") as f:
+                                        blob = f.read()
+                                    rpath = f"actions-data-download/{fname}"
+                                    msg = f"[DataSharingManager] Update {fname} - {PKDateUtilities.currentDateTime()}"
+                                    if self._put_github_file(api_base, branch_name, headers, rpath, blob, msg):
+                                        committed_files.append(rpath)
                 except Exception as e:
-                    self.logger.error(f"🛑 🛑 🛑 🛑 Error committing {local_path}: {e}")
-            
+                    self.logger.error(f"🛑 Error encrypting/committing daily data: {e}")
+            else:
+                self.logger.warning(
+                    f"⚠️ Daily pkl missing or below minimum ({DAILY_PKL_MIN_SIZE/(1024*1024):.0f} MB) - skipping"
+                )
+
+            # --- 2. Intraday encrypted .pkl.enc (never plaintext) ---
+            intraday_candidates = [
+                self.get_intraday_pkl_path(),
+                os.path.join(self.data_dir, f"intraday_stock_data_{today_suffix}.pkl"),
+            ]
+            intraday_src = next(
+                (p for p in intraday_candidates if os.path.exists(p) and os.path.getsize(p) >= INTRADAY_PKL_MIN_SIZE),
+                None,
+            )
+            if intraday_src:
+                try:
+                    with open(intraday_src, "rb") as f:
+                        local_intraday = pickle.load(f)
+                    intraday_remote = f"actions-data-download/intraday_stock_data_{today_suffix}.pkl.enc"
+                    aad = f"{key_date_ymd}:intraday:minute".encode("utf-8")
+                    _, remote_enc_bytes, status = self._fetch_remote_github_file(
+                        api_base, branch_name, headers, intraday_remote
+                    )
+                    if status == 200 and remote_enc_bytes:
+                        try:
+                            remote_raw = PKDataCrypto.decryptBytes(remote_enc_bytes, keys["paidKey"], aad=aad)
+                            remote_intraday = pickle.loads(remote_raw)
+                            local_intraday = self.merge_pkl_dicts(
+                                remote_intraday, local_intraday, is_intraday=True
+                            )
+                        except Exception as merge_err:
+                            self.logger.warning(
+                                f"⚠️ Could not decrypt/merge existing {intraday_remote}: {merge_err}; "
+                                "skipping intraday commit to avoid overwriting existing data"
+                            )
+                            local_intraday = None
+                    elif status not in (200, 404):
+                        self.logger.warning(
+                            f"⚠️ Unexpected status {status} checking {intraday_remote}; skipping intraday commit"
+                        )
+                        local_intraday = None
+
+                    if local_intraday is not None:
+                        valid, detail = self._validate_intraday_pkl_dict(local_intraday)
+                        if not valid:
+                            self.logger.warning(f"⚠️ Intraday pkl failed validation ({detail}) - skipping commit")
+                        else:
+                            raw_bytes = pickle.dumps(local_intraday, protocol=pickle.HIGHEST_PROTOCOL)
+                            if len(raw_bytes) < INTRADAY_PKL_MIN_SIZE:
+                                self.logger.warning(
+                                    f"⚠️ Merged intraday pkl size ({len(raw_bytes)/(1024*1024):.2f} MB) below minimum - skipping"
+                                )
+                            else:
+                                enc_blob = PKDataCrypto.encryptBytes(raw_bytes, keys["paidKey"], aad=aad)
+                                for fname in (
+                                    f"intraday_stock_data_{today_suffix}.pkl.enc",
+                                    "intraday_1m_candles.pkl.enc",
+                                ):
+                                    rpath = f"actions-data-download/{fname}"
+                                    msg = f"[DataSharingManager] Update {fname} - {PKDateUtilities.currentDateTime()}"
+                                    if self._put_github_file(api_base, branch_name, headers, rpath, enc_blob, msg):
+                                        committed_files.append(rpath)
+                except Exception as e:
+                    self.logger.error(f"🛑 Error encrypting/committing intraday data: {e}")
+            else:
+                self.logger.warning(
+                    f"⚠️ Intraday pkl missing or below minimum ({INTRADAY_PKL_MIN_SIZE/(1024*1024):.0f} MB) - skipping"
+                )
             if committed_files:
                 self.last_commit_time = datetime.now(KOLKATA_TZ)
-                self.logger.info(f"✅ Successfully committed {len(committed_files)} files to PKScreener")
+                self.logger.info(f"✅ Successfully committed {len(committed_files)} encrypted files to PKScreener")
                 return True
-            
+
+            if not retry:
+                self.logger.info(f"Retrying encrypted commit into {branch_name}!")
+                return self.commit_pkl_files(
+                    branch_name=branch_name,
+                    candle_store=candle_store,
+                    max_stale_seconds=max_stale_seconds,
+                    retry=True,
+                )
             self.logger.warning("⚠️ No files were successfully committed")
             return False
             
