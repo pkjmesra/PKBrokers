@@ -472,6 +472,63 @@ class DataSharingManager:
             max_stale_seconds=max_stale_seconds,
         )
 
+    def _fetch_datakeys_turso_http(self, key_date: str = None) -> Tuple[Optional[str], Optional[str]]:
+        """Query (baseKey, paidKey) from Turso over HTTPS (works even when libsql is not installed)."""
+        try:
+            from PKDevTools.classes.Environment import PKEnvironment
+            secrets = PKEnvironment().allSecrets or {}
+            tdu = (os.environ.get("TDU") or secrets.get("TDU") or "").strip().strip("'\"")
+            tat = (os.environ.get("TAT") or secrets.get("TAT") or "").strip().strip("'\"")
+            if not tdu or not tat:
+                self.logger.warning("⚠️ Turso TDU/TAT credentials not found in env or .env.dev")
+                return None, None
+            http_url = tdu.replace("libsql://", "https://").rstrip("/") + "/v2/pipeline"
+            if key_date:
+                stmt = {
+                    "sql": (
+                        "SELECT baseKey, paidKey FROM datakeys "
+                        "ORDER BY CASE WHEN keyDate = ? THEN 0 ELSE 1 END, keyDate DESC LIMIT 1"
+                    ),
+                    "args": [{"type": "text", "value": str(key_date)}],
+                }
+            else:
+                stmt = {
+                    "sql": "SELECT baseKey, paidKey FROM datakeys ORDER BY keyDate DESC LIMIT 1"
+                }
+            resp = requests.post(
+                http_url,
+                json={"requests": [{"type": "execute", "stmt": stmt}, {"type": "close"}]},
+                headers={"Authorization": f"Bearer {tat}", "Content-Type": "application/json"},
+                timeout=15,
+            )
+            if resp.status_code != 200:
+                self.logger.warning(f"⚠️ Turso HTTP datakeys lookup failed with status {resp.status_code}")
+                return None, None
+            rows = resp.json().get("results", [{}])[0].get("response", {}).get("result", {}).get("rows", [])
+            if rows and len(rows[0]) >= 2:
+                return rows[0][0].get("value"), rows[0][1].get("value")
+            self.logger.warning(f"⚠️ No datakeys row found in Turso for {key_date or 'latest'}")
+        except Exception as exc:
+            self.logger.warning(f"⚠️ Turso HTTP datakeys lookup error: {exc}")
+        return None, None
+
+    def _resolve_data_keys(self, key_date: str = None) -> Tuple[Optional[str], Optional[str]]:
+        """Resolve (baseKey, paidKey) from env, remote DBManager, or Turso HTTPS."""
+        env_base = os.environ.get("PK_DATA_BASE_KEY")
+        env_paid = os.environ.get("PK_DATA_PAID_KEY")
+        if env_base or env_paid:
+            return env_base, env_paid
+        try:
+            from PKDevTools.classes.DBManager import DBManager
+            db = DBManager()
+            if db.libsql_available or db.sqlitePath:
+                keys = db.getDataKeys(key_date) or {}
+                if keys.get("baseKey") or keys.get("paidKey"):
+                    return keys.get("baseKey"), keys.get("paidKey")
+        except Exception as exc:
+            self.logger.debug(f"DBManager.getDataKeys unavailable: {exc}")
+        return self._fetch_datakeys_turso_http(key_date=key_date)
+
     def _download_encrypted_from_github(
         self,
         file_type: str = "daily",
@@ -481,13 +538,13 @@ class DataSharingManager:
     ) -> Tuple[bool, Optional[str], int]:
         """Download and decrypt .pkl.enc market data from actions-data-download."""
         try:
-            from PKDevTools.classes.DBManager import DBManager
             from PKDevTools.classes.PKDataCrypto import PKDataCrypto
 
             output_path = self.get_daily_pkl_path() if file_type == "daily" else self.get_intraday_pkl_path()
             base_url = f"{PKSCREENER_RAW_BASE}/{ACTIONS_DATA_BRANCH}/actions-data-download"
             mr = requests.get(f"{base_url}/data_manifest.json", timeout=MAX_NETWORK_TIMEOUT)
             if mr.status_code != 200:
+                self.logger.warning(f"⚠️ Could not fetch data_manifest.json (HTTP {mr.status_code})")
                 return False, None, 0
             manifest = mr.json()
             latest_date = manifest.get("latest_date", "")
@@ -495,12 +552,11 @@ class DataSharingManager:
             if not latest_date:
                 return False, None, 0
 
-            keys = DBManager().getDataKeys(latest_date) or {}
-            base_key = keys.get("baseKey")
-            paid_key = keys.get("paidKey")
+            base_key, paid_key = self._resolve_data_keys(latest_date)
 
             if file_type == "daily":
                 if not base_key:
+                    self.logger.warning(f"⚠️ No baseKey available to decrypt daily .pkl.enc for {latest_date}")
                     return False, None, 0
                 base_resp = requests.get(f"{base_url}/{manifest['base_file']}", timeout=60)
                 if base_resp.status_code != 200 or len(base_resp.content) <= 64:
@@ -517,6 +573,7 @@ class DataSharingManager:
                         data = PKDataCrypto.mergeBaseAndDelta(data, delta_dict)
             else:
                 if not paid_key:
+                    self.logger.warning(f"⚠️ No paidKey available to decrypt intraday .pkl.enc for {latest_date}")
                     return False, None, 0
                 blob = b""
                 for candidate in (f"intraday_stock_data_{target_dmy}.pkl.enc", "intraday_1m_candles.pkl.enc"):
@@ -558,7 +615,7 @@ class DataSharingManager:
                     _, _, _, _, _, stale_seconds = self.validate_pkl_freshness(output_path)
             return True, output_path, stale_seconds
         except Exception as e:
-            self.logger.debug(f"Encrypted GitHub download unavailable for {file_type}: {e}")
+            self.logger.warning(f"⚠️ Encrypted GitHub download failed for {file_type}: {e}")
             return False, None, 0
 
     def _download_plaintext_from_github(self, file_type: str = "daily", validate_freshness: bool = True,
@@ -2170,7 +2227,15 @@ class DataSharingManager:
 
             # Fail closed: never commit plaintext .pkl if daily DEKs are unavailable
             try:
-                keys = get_or_create_daily_keys(key_date_ymd)
+                from PKDevTools.classes.DBManager import DBManager
+                db = DBManager()
+                if db.libsql_available or db.sqlitePath:
+                    keys = get_or_create_daily_keys(key_date_ymd, db=db)
+                else:
+                    b_key, p_key = self._resolve_data_keys(key_date_ymd)
+                    if not b_key or not p_key:
+                        raise RuntimeError("Turso unavailable and no existing data keys found via HTTPS")
+                    keys = {"date": key_date_ymd, "baseKey": b_key, "paidKey": p_key}
             except Exception as key_err:
                 self.logger.error(
                     f"🛑 Could not resolve daily encryption keys for {key_date_ymd}: {key_err}; "

@@ -518,6 +518,9 @@ jobs:
     - name: Ensure instruments table exists in database
       # Step: Create and populate the instruments table for token→symbol mapping
       # This is critical for generating readable PKL files with symbol names
+      env:
+        TDU: ${{ secrets.TDU }}
+        TAT: ${{ secrets.TAT }}
       run: |
         cd pkbrokers/kite/examples/
         
@@ -1092,6 +1095,8 @@ jobs:
         CI_PAT: ${{ secrets.CI_PAT }}
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         RETRY_COUNT: ${{ inputs.retry_count || 0 }}
+        TDU: ${{ secrets.TDU }}
+        TAT: ${{ secrets.TAT }}
       run: |
         echo "⚠️ Data stale (attempt $((RETRY_COUNT+1))/3). Cleaning and retriggering..."
         
@@ -1759,6 +1764,7 @@ jobs:
         TDU: ${{ secrets.TDU }}
         TAT: ${{ secrets.TAT }}
       run: |
+        pip install -e . kiteconnect pkdevtools libsql
         # Determine target date using Archiver
         TARGET_INFO=$(python3 -c "
         from PKDevTools.classes import Archiver
