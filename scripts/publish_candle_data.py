@@ -320,38 +320,12 @@ def update_metadata(
 
 def cleanup_old_snapshots(output_dir: str, keep_days: int = 7):
     """
-    Clean up old snapshot directories.
-    
-    Args:
-        output_dir: Base output directory
-        keep_days: Number of days to keep
+    Deliberately a no-op: past per-day candle snapshots are never deleted.
+
+    They are the history that lets intraday analysis be re-run for any earlier trading day, so the
+    former "keep N days" pruning was removed. ``keep_days`` is accepted only for CLI compatibility.
     """
-    try:
-        candles_dir = os.path.join(output_dir, "candles")
-        if not os.path.exists(candles_dir):
-            return
-        
-        cutoff_date = datetime.now() - __import__('datetime').timedelta(days=keep_days)
-        cutoff_str = cutoff_date.strftime("%Y-%m-%d")
-        
-        for dirname in os.listdir(candles_dir):
-            dir_path = os.path.join(candles_dir, dirname)
-            
-            # Skip non-date directories
-            if not os.path.isdir(dir_path):
-                continue
-            
-            try:
-                # Check if directory name is a date
-                if dirname < cutoff_str and len(dirname) == 10:
-                    import shutil
-                    shutil.rmtree(dir_path)
-                    logger.info(f"Cleaned up old snapshot directory: {dirname}")
-            except ValueError:
-                continue
-                
-    except Exception as e:
-        logger.warning(f"⚠️ Error during cleanup: {e}")
+    logger.info(f"Keeping all past candle snapshots under {output_dir}/candles (keep_days={keep_days} ignored)")
 
 
 def main():

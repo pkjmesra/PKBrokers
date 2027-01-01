@@ -288,9 +288,13 @@ jobs:
                         pkl_files = []
                         
                         for file in files:
-                            if file['name'].startswith('stock_data_') and file['name'].endswith('.pkl'):
-                                # Extract date from filename (stock_data_DDMMYYYY.pkl)
-                                date_str = file['name'].replace('stock_data_', '').replace('.pkl', '')
+                            # Encrypted artifacts (stock_data_base_/stock_data_delta_<DDMMYYYY>.pkl.enc) are what the
+                            # branch publishes now; the date comes from the NAME so nothing has to be downloaded.
+                            name = file['name']
+                            is_enc = name.endswith('.pkl.enc') and (name.startswith('stock_data_base_') or name.startswith('stock_data_delta_'))
+                            if is_enc or (name.startswith('stock_data_') and name.endswith('.pkl')):
+                                # Extract date from filename (stock_data_DDMMYYYY.pkl / stock_data_base_DDMMYYYY.pkl.enc)
+                                date_str = name.replace('stock_data_base_', '').replace('stock_data_delta_', '').replace('stock_data_', '').replace('.pkl.enc', '').replace('.pkl', '')
                                 try:
                                     file_date = datetime.strptime(date_str, '%d%m%Y').date()
                                     pkl_files.append((file_date, file['name'], file['download_url']))
@@ -302,41 +306,21 @@ jobs:
                             pkl_files.sort(key=lambda x: x[0], reverse=True)
                             latest_date, latest_name, latest_url = pkl_files[0]
                             print(f'Latest file found: {latest_name} from {latest_date}', file=sys.stderr)
+                            if latest_name.endswith('.pkl.enc'):
+                                # Encrypted: the filename date is authoritative, no download/decrypt needed here.
+                                LATEST_FILE = latest_url
+                                LATEST_DATE = latest_date
+                            else:
                             
-                            # Download the latest file
-                            r = requests.get(latest_url, timeout=60)
-                            if r.status_code == 200 and len(r.content) > 800000:
-                                data = pickle.loads(r.content)
-                                if len(data) > 100:
-                                    LATEST_FILE = latest_url
-                                    LATEST_DATE = latest_date
+                                # Download the latest file
+                                r = requests.get(latest_url, timeout=60)
+                                if r.status_code == 200 and len(r.content) > 800000:
+                                    data = pickle.loads(r.content)
+                                    if len(data) > 100:
+                                        LATEST_FILE = latest_url
+                                        LATEST_DATE = latest_date
                 except Exception as e:
                     print(f'Error listing directory: {e}', file=sys.stderr)
-            
-            # Method 3: Fallback to hardcoded URLs if both methods fail
-            if LATEST_FILE is None:
-                print('Falling back to hardcoded URLs...', file=sys.stderr)
-                urls = [
-                    'https://raw.githubusercontent.com/pkjmesra/PKScreener/actions-data-download/actions-data-download/stock_data_17122025.pkl',
-                ]
-                
-                for url in urls:
-                    try:
-                        r = requests.get(url, timeout=60)
-                        if r.status_code == 200 and len(r.content) > 800000:
-                            data = pickle.loads(r.content)
-                            if len(data) > 100:
-                                print(f'Found pkl: {url}', file=sys.stderr)
-                                LATEST_FILE = url
-                                # Extract date from URL
-                                date_str = url.split('stock_data_')[-1].split('.pkl')[0]
-                                try:
-                                    LATEST_DATE = datetime.strptime(date_str, '%d%m%Y').date()
-                                except:
-                                    LATEST_DATE = None
-                                break
-                    except: 
-                        continue
             
             # If no data found, return default offset
             if LATEST_FILE is None:
@@ -742,15 +726,21 @@ jobs:
         rm -f "actions-data-download/$DATED_INSTRUMENTS_FILE" "actions-data-download/$DATED_INSTRUMENTS_ZIP"
 
         
-        # Delete any older instrument_history_*.db.zip / .db.zip.enc files (except the current .enc)
-        echo "Removing older instrument_history_*.db.zip* files..."
-        OLD_FILES=$(ls actions-data-download/instrument_history_${{ inputs.period }}_*.db.zip* 2>/dev/null | grep -v "$DATED_INSTRUMENTS_ENC" || true)
-        if [ -n "$OLD_FILES" ]; then
-          echo "Found old instrument_history files to remove:"
-          echo "$OLD_FILES"
-          rm -f $OLD_FILES
+        # Older dated instrument_history files are pruned ONLY for the daily period.
+        # Intraday periods (minute, 5minute, ...) are NEVER deleted: one file per trading day is kept so
+        # intraday analysis can be re-run for any past day.
+        if [ "${{ inputs.period }}" = "day" ]; then
+          echo "Removing older instrument_history_day_*.db.zip* files..."
+          OLD_FILES=$(ls actions-data-download/instrument_history_${{ inputs.period }}_*.db.zip* 2>/dev/null | grep -v "$DATED_INSTRUMENTS_ENC" || true)
+          if [ -n "$OLD_FILES" ]; then
+            echo "Found old instrument_history files to remove:"
+            echo "$OLD_FILES"
+            rm -f $OLD_FILES
+          else
+            echo "No old instrument_history files found"
+          fi
         else
-          echo "No old instrument_history files found"
+          echo "Keeping all past ${{ inputs.period }} (intraday) instrument_history files - never deleted"
         fi
         
         # Configure git
@@ -1150,11 +1140,16 @@ jobs:
         git clone --single-branch --branch actions-data-download https://x-access-token:$CI_PAT@github.com/pkjmesra/PKScreener.git pkscreener-data
         cd pkscreener-data
         DATED_ENC="${DATED_ZIP}.enc"
-        for stale_file in "$DATED_ENC" "$DATED_ZIP"; do
+        # Intraday files are never removed (a retry simply overwrites the same dated file).
+        if [ "${{ inputs.period }}" = "day" ]; then
+          for stale_file in "$DATED_ENC" "$DATED_ZIP"; do
             if [ -f "actions-data-download/$stale_file" ]; then
                 git rm "actions-data-download/$stale_file"
             fi
-        done
+          done
+        else
+          echo "Keeping intraday ${{ inputs.period }} file(s): not removing anything"
+        fi
         if ! git diff --staged --quiet; then
             git config user.name "github-actions[bot]"
             git config user.email "actions@github.com"

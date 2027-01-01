@@ -502,6 +502,10 @@ def _download_encrypted_daily(verbose: bool = True) -> Optional[Dict]:
         return None
 
 
+# Plain (unencrypted) pkls are not published any more; only probe the most recent days for them.
+PLAINTEXT_FALLBACK_DAYS = 5
+
+
 def download_historical_pkl(verbose: bool = True, past_offset: int = 30) -> Tuple[Optional[Dict], int]:
     """
     Download the most recent historical pkl from GitHub.
@@ -518,56 +522,45 @@ def download_historical_pkl(verbose: bool = True, past_offset: int = 30) -> Tupl
         Tuple of (data_dict, missing_trading_days) or (None, 0) if not found
     """
     
-    # Try multiple locations and date formats
-    base_urls = [
-        "https://raw.githubusercontent.com/pkjmesra/PKScreener/actions-data-download/actions-data-download/",
-        "https://raw.githubusercontent.com/pkjmesra/PKScreener/actions-data-download/results/Data/",
-    ]
-    
-    # Try last `past_offset` days
-    today = datetime.now()
-    # Look back up to 30 days to find a valid pkl file with quality data
-    for days_back in range(past_offset if past_offset > 0 else 30):
-        date_string = PKDateUtilities.nthPastTradingDateStringFromFutureDate(n=days_back, d1=today)
-        check_date = datetime.strptime(date_string, "%Y-%m-%d").date()
-        
-        # Try different date formats
-        date_formats = [
-            check_date.strftime('%d%m%Y'),  # 25022026
-        ]
-        
-        for base_url in base_urls:
-            for date_str in date_formats:
-                url = f"{base_url}stock_data_{date_str}.pkl"
-                try:
-                    log(f"Trying: {url}", verbose)
-                    response = requests.get(url, timeout=30)
-                    if response.status_code == 200 and len(response.content) > 1000000:  # > 1MB
-                        data = pickle.loads(response.content)
-                        if isinstance(data, dict) and len(data) >= 100:
-                            if not _has_enough_history(data, verbose):
-                                log(f"⚠️ Skipping {url} - insufficient historical data", verbose)
-                                continue
-                            
-                            # Also validate that the actual data date is close to the filename date
-                            actual_missing = calculate_missing_trading_days(data, verbose)
-                            if actual_missing > 20:
-                                log(f"⚠️ Skipping {url} - data too stale ({actual_missing} trading days behind)", verbose)
-                                continue
-                            
-                            log(f"✅ Downloaded historical pkl: {len(data)} instruments, {len(response.content)/1024/1024:.1f} MB", verbose)
-                            
-                            return data, actual_missing
-                except Exception as e:
-                    continue
-    
-    # The branch now publishes only encrypted artifacts: fall back to them (keys come from the key store).
+    # 1) The branch publishes ONLY encrypted artifacts (.pkl.enc): try them first. One manifest
+    #    lookup (or a handful of HEAD probes) instead of hundreds of plaintext URLs that can only 404.
     data = _download_encrypted_daily(verbose)
     if data and len(data) >= 100 and _has_enough_history(data, verbose):
         actual_missing = calculate_missing_trading_days(data, verbose)
         if actual_missing <= 20:
             log(f"✅ Downloaded encrypted historical pkl: {len(data)} instruments", verbose)
             return data, actual_missing
+
+    # 2) Legacy plaintext fallback (only for a branch that still carries plain .pkl files).
+    #    Bounded: the plaintext files are no longer published, so never scan a whole year.
+    base_urls = [
+        "https://raw.githubusercontent.com/pkjmesra/PKScreener/actions-data-download/actions-data-download/",
+        "https://raw.githubusercontent.com/pkjmesra/PKScreener/actions-data-download/results/Data/",
+    ]
+    today = datetime.now()
+    for days_back in range(min(past_offset if past_offset > 0 else PLAINTEXT_FALLBACK_DAYS, PLAINTEXT_FALLBACK_DAYS)):
+        date_string = PKDateUtilities.nthPastTradingDateStringFromFutureDate(n=days_back, d1=today)
+        check_date = datetime.strptime(date_string, "%Y-%m-%d").date()
+        date_str = check_date.strftime('%d%m%Y')  # 25022026
+        for base_url in base_urls:
+            url = f"{base_url}stock_data_{date_str}.pkl"
+            try:
+                log(f"Trying: {url}", verbose)
+                response = requests.get(url, timeout=30)
+                if response.status_code == 200 and len(response.content) > 1000000:  # > 1MB
+                    data = pickle.loads(response.content)
+                    if isinstance(data, dict) and len(data) >= 100:
+                        if not _has_enough_history(data, verbose):
+                            log(f"⚠️ Skipping {url} - insufficient historical data", verbose)
+                            continue
+                        actual_missing = calculate_missing_trading_days(data, verbose)
+                        if actual_missing > 20:
+                            log(f"⚠️ Skipping {url} - data too stale ({actual_missing} trading days behind)", verbose)
+                            continue
+                        log(f"✅ Downloaded historical pkl: {len(data)} instruments, {len(response.content)/1024/1024:.1f} MB", verbose)
+                        return data, actual_missing
+            except Exception:
+                continue
 
     log("❌ Could not download historical pkl from GitHub", verbose)
     return None, 0

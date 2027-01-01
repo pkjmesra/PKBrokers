@@ -33,7 +33,7 @@ jobs:
       - name: Check publish window (market hours + 10 min)
         id: window
         run: |
-          if python3 pkbrokers/scripts/branch_sync.py window --grace-minutes 10; then
+          if python3 scripts/branch_sync.py window --grace-minutes 10; then
             echo "open=true" >> "$GITHUB_OUTPUT"
           else
             echo "open=false" >> "$GITHUB_OUTPUT"
@@ -127,7 +127,7 @@ jobs:
           if [ -f "results/Data/ticks.json" ]; then
             mkdir -p pkscreener-data/results/Data
             # Merge into the branch copy (union by instrument, newer wins); never overwrite
-            python3 pkbrokers/scripts/branch_sync.py merge-ticks results/Data/ticks.json pkscreener-data/results/Data/ticks.json || {
+            python3 scripts/branch_sync.py merge-ticks results/Data/ticks.json pkscreener-data/results/Data/ticks.json || {
               echo "Merge failed; leaving branch ticks.json untouched"
               exit 1
             }

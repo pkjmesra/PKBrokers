@@ -562,7 +562,7 @@ See [ARCHITECTURE.md](docs/ARCHITECTURE.md#github-actions-workflows) for detaile
 
 **Publishing to PKScreener's `actions-data-download` branch**
 
-- Commits happen only on NSE trading days from 09:15 IST until 10 minutes after close (15:40 IST). `DataSharingManager.commit_pkl_files()` and the `w0`/`w-sync` workflows (via `pkbrokers/scripts/branch_sync.py window`) skip otherwise.
+- Commits happen only on NSE trading days from 09:15 IST until 10 minutes after close (15:40 IST). `DataSharingManager.commit_pkl_files()` and the `w0`/`w-sync` workflows (via `scripts/branch_sync.py window`) skip otherwise.
 - Syncs never overwrite the branch's data: `branch_sync.py merge-ticks` unions `ticks.json` by instrument (newer `last_updated` wins) and `merge-pkl` appends and de-duplicates rows. If an existing branch file cannot be read or merged, it is left untouched.
 
 ---
@@ -894,3 +894,24 @@ If the manifest is not on the `actions-data-download` branch (404), the bot no l
   next run on unpublished data. A queued run waits; GitHub keeps only one pending run per group.
 * `w5-workflow-db-backup.yml` (Turso to GitHub backup) skips itself once the variable is `sqlite`; `w6-workflow-db-writer.yml`
   is then the single scheduled writer.
+
+### Encrypted-only publishing, and what never gets deleted
+
+- The `actions-data-download` branch carries market data **only** as `stock_data_base_/stock_data_delta_<DDMMYYYY>.pkl.enc`,
+  `intraday_stock_data_<DDMMYYYY>.pkl.enc` and `instrument_history_<period>_<DDMMYYYY>.db.zip.enc` (plus json manifests and
+  `ticks.json`). The orchestrator publishes them through `DataSharingManager.commit_pkl_files()` (fail-closed without a key);
+  `w1` publishes the history files. `w0` no longer copies any plaintext `.pkl` to the branch.
+- `pkl` generation (`generate_pkl_from_ticks.py`) reads the encrypted artifacts first. The legacy plaintext lookup is a
+  bounded fallback (last `PLAINTEXT_FALLBACK_DAYS = 5` days), not a scan of the whole offset.
+- **Intraday files are never deleted**: one file per trading day is kept for every intraday period. Only the daily
+  `instrument_history_day_*` files are pruned. `scripts/publish_candle_data.py` no longer prunes dated candle snapshots.
+- Every script a workflow calls must exist (`test/test_workflow_encrypted_publish.py` checks this for all workflows).
+  `branch_sync.py` lives in the repo-root `scripts/` folder (not `pkbrokers/scripts/`).
+
+### Data-key changes refresh the users' OTP PDFs
+
+A new trading day creates a new daily data key, and the plan PDFs (`<userid>.pdf` on PKScreener's `SubData` branch) carry the
+keys. After `db_writer.py` has **published** a database in which a key was written/changed within the last 25 minutes it
+dispatches PKScreener's `18. Sub Data` workflow with `subtype=refreshkeys` (`pkbrokers/bot/keyChangeNotifier.py`, needs
+`CI_PAT` with `actions:write` on PKScreener). PKScreener then rebuilds every still-valid PDF with the **same OTP**.
+The dispatch is best-effort and idempotent; the hourly Sub Data run performs the same refresh as a backstop.

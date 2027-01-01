@@ -208,6 +208,12 @@ jobs:
         PYTHONUNBUFFERED: 1
         PKDevTools_Default_Log_Level: ${{ env.PKDevTools_Default_Log_Level }}
         PK_USE_ENHANCED_FRESHNESS: "true"
+        TDU: ${{ secrets.TDU }}
+        TAT: ${{ secrets.TAT }}
+        PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
+        PK_DB_PROVIDER: ${{ vars.PK_DB_PROVIDER || secrets.PK_DB_PROVIDER || 'sqlite' }}
+        CI_PAT: ${{ secrets.CI_PAT }}
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         set -euo pipefail
         cd pkbrokers/kite/examples/
@@ -252,6 +258,13 @@ jobs:
     - name: Generate pkl files from ticks
       if: always() && steps.capture.outcome != 'skipped'
       id: generate-pkl
+      env:
+        TDU: ${{ secrets.TDU }}
+        TAT: ${{ secrets.TAT }}
+        PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
+        PK_DB_PROVIDER: ${{ vars.PK_DB_PROVIDER || secrets.PK_DB_PROVIDER || 'sqlite' }}
+        CI_PAT: ${{ secrets.CI_PAT }}
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         echo "Generating pkl files using the reliable pkl generator script..."
         
@@ -286,7 +299,7 @@ jobs:
         echo "Checking for files to push to PKScreener with size validation..."
 
         # Never publish outside market hours (+10 minutes after close)
-        if ! python3 pkbrokers/scripts/branch_sync.py window --grace-minutes 10; then
+        if ! python3 scripts/branch_sync.py window --grace-minutes 10; then
           echo "⏸️ Outside market hours (+10 min after close) - skipping publish to PKScreener"
           exit 0
         fi
@@ -298,8 +311,6 @@ jobs:
         
         # Define size thresholds (in bytes)
         TICKS_MIN_SIZE=500000        # 1 MB minimum for ticks.json
-        DAILY_PKL_MIN_SIZE=1
-        INTRADAY_PKL_MIN_SIZE=1
         
         # Define paths - check multiple locations
         TICKS_PATH_1="pkbrokers/kite/examples/results/Data/ticks.json"
@@ -345,38 +356,6 @@ jobs:
         FILES_COPIED=0
         TICKS_COMMITTED=false
         
-        # Function to validate and copy file with size check
-        validate_and_copy() {
-            local src_file=$1
-            local dst_path=$2
-            local min_size=$3
-            local file_type=$4
-            
-            if [ -f "$src_file" ]; then
-                local file_size=$(stat -c%s "$src_file" 2>/dev/null || stat -f%z "$src_file")
-                echo "Found $file_type: $src_file ($file_size bytes)"
-                
-                if [ "$file_size" -gt "$min_size" ]; then
-                    echo "  ✅ Non-empty file validation passed ($file_size bytes)"
-                    local merge_flags=""
-                    case "$src_file" in *intraday*) merge_flags="--intraday" ;; esac
-                    # Merge (append + de-duplicate) into the branch copy; never overwrite
-                    if python3 pkbrokers/scripts/branch_sync.py merge-pkl "$src_file" "$dst_path" $merge_flags; then
-                        FILES_COPIED=$((FILES_COPIED + 1))
-                        return 0
-                    fi
-                    echo "  ⚠️ Merge failed - leaving branch copy untouched"
-                    return 1
-                else
-                    echo "  ⚠️ File is empty ($file_size bytes) - skipping"
-                    return 1
-                fi
-            else
-                echo "  ℹ️ File not found: $src_file"
-                return 1
-            fi
-        }
-        
         # Copy and validate ticks.json
         if [ "$TICKS_FOUND" = true ]; then
             TICKS_SIZE=$(stat -c%s "$TICKS_PATH" 2>/dev/null || stat -f%z "$TICKS_PATH")
@@ -385,7 +364,7 @@ jobs:
             if [ "$TICKS_SIZE" -gt "$TICKS_MIN_SIZE" ]; then
                 echo "  ✅ ticks.json size validation passed ($(($TICKS_SIZE/1024/1024)) MB >= 1 MB)"
                 # Merge into what is already on the branch; never overwrite it
-                if python3 pkbrokers/scripts/branch_sync.py merge-ticks "$TICKS_PATH" pkscreener-data/results/Data/ticks.json; then
+                if python3 scripts/branch_sync.py merge-ticks "$TICKS_PATH" pkscreener-data/results/Data/ticks.json; then
                   FILES_COPIED=$((FILES_COPIED + 1))
                   TICKS_COMMITTED=true
                 else
@@ -396,79 +375,12 @@ jobs:
             fi
         fi
         
-        # Define specific file names with date suffix
-        DAILY_CANDLES_FILE="$DATA_DIR/daily_candles.pkl"
-        STOCK_DATA_FILE="$DATA_DIR/stock_data_$ARCHIVE_DATE_STR.pkl"
-        INTRADAY_CANDLES_FILE="$DATA_DIR/intraday_1m_candles.pkl"
-        INTRADAY_STOCK_DATA_FILE="$DATA_DIR/intraday_stock_data_$ARCHIVE_DATE_STR.pkl"
-        
-        # Copy and validate daily pkl files
+        # NOTE: market data (.pkl) is deliberately NOT published from here.
+        # The orchestrator publishes encrypted .pkl.enc files itself through
+        # DataSharingManager.commit_pkl_files() (fail-closed when no key is available), so
+        # copying the plaintext generator output into the public branch would leak it.
         echo ""
-        echo "Validating daily pkl files (non-empty):"
-        if ! validate_and_copy "$DAILY_CANDLES_FILE" "pkscreener-data/actions-data-download/daily_candles.pkl" $DAILY_PKL_MIN_SIZE "daily_candles.pkl"; then
-          echo "Daily generic PKL was not copied"
-        fi
-        DATED_DAILY_VALID=false
-        if validate_and_copy "$STOCK_DATA_FILE" "pkscreener-data/actions-data-download/stock_data_$ARCHIVE_DATE_STR.pkl" $DAILY_PKL_MIN_SIZE "stock_data_$ARCHIVE_DATE_STR.pkl"; then
-          DATED_DAILY_VALID=true
-        fi
-        
-        # Copy and validate intraday pkl files
-        echo ""
-        echo "Validating intraday pkl files (non-empty):"
-        if ! validate_and_copy "$INTRADAY_CANDLES_FILE" "pkscreener-data/actions-data-download/intraday_1m_candles.pkl" $INTRADAY_PKL_MIN_SIZE "intraday_1m_candles.pkl"; then
-          echo "Intraday generic PKL was not copied"
-        fi
-        DATED_INTRADAY_VALID=false
-        if validate_and_copy "$INTRADAY_STOCK_DATA_FILE" "pkscreener-data/actions-data-download/intraday_stock_data_$ARCHIVE_DATE_STR.pkl" $INTRADAY_PKL_MIN_SIZE "intraday_stock_data_$ARCHIVE_DATE_STR.pkl"; then
-          DATED_INTRADAY_VALID=true
-        fi
-
-        CLEAN_OLD_DATED_PKLS=$(python3 - <<'PY'
-        from datetime import datetime, time
-        from zoneinfo import ZoneInfo
-
-        from PKDevTools.classes.PKDateUtilities import PKDateUtilities
-
-        now = datetime.now(ZoneInfo("Asia/Kolkata"))
-        is_holiday, _ = PKDateUtilities.isTodayHoliday()
-        should_clean = (
-            now.weekday() < 5
-            and not is_holiday
-            and now.time() >= time(15, 35)
-        )
-        print("true" if should_clean else "false")
-        PY
-        )
-
-        if [ "$CLEAN_OLD_DATED_PKLS" = "true" ] &&
-           [ "$DATED_DAILY_VALID" = "true" ] &&
-           [ "$DATED_INTRADAY_VALID" = "true" ]; then
-          echo "Removing previous market-date DAILY PKLs (intraday files are always kept) after today's files were validated..."
-          python3 - "$ARCHIVE_DATE_STR" <<'PY'
-        import os
-        import re
-        import sys
-
-        directory = "pkscreener-data/actions-data-download"
-        current_date = sys.argv[1]
-        # Intraday files (intraday_stock_data_<DDMMYYYY>.pkl and .pkl.enc) are NEVER removed:
-        # one file per trading day is kept so intraday analysis can be re-run for any past day.
-        dated_pkl = re.compile(r"stock_data_(\d{8})\.pkl")
-        removed = 0
-
-        for name in os.listdir(directory):
-            match = dated_pkl.fullmatch(name)
-            if match and match.group(1) != current_date:
-                os.remove(os.path.join(directory, name))
-                print(f"Removed old dated PKL: {name}")
-                removed += 1
-
-        print(f"Removed {removed} previous-date PKL file(s)")
-        PY
-        elif [ "$CLEAN_OLD_DATED_PKLS" = "true" ]; then
-          echo "Skipping old PKL cleanup: today's dated daily and intraday files were not both validated"
-        fi
+        echo "Skipping plaintext pkl publish - encrypted .pkl.enc files are committed by the orchestrator"
         
         # Check for any candles.db files (optional, no size validation)
         CANDLES_DB_FILE="$DATA_DIR/candles_$ARCHIVE_DATE_STR.db"

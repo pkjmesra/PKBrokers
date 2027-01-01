@@ -1140,15 +1140,48 @@ class InstrumentDataManager:
             and self.local_pickle_path.stat().st_size > 0
         )
 
+    def _fetch_encrypted_daily_bytes(self) -> Optional[bytes]:
+        """Decrypted daily pickle bytes from the encrypted ``.pkl.enc`` artifacts on the branch.
+
+        The branch publishes only encrypted files, so this is the primary source. The result is cached
+        because ``_check_pickle_exists_remote`` and ``_load_pickle_from_github`` run back to back.
+        """
+        cached = getattr(self, "_encrypted_daily_bytes", None)
+        if cached:
+            return cached
+        try:
+            import tempfile
+            from pkbrokers.bot.dataSharingManager import DataSharingManager
+            with tempfile.TemporaryDirectory(prefix="dm-enc-") as tmp:
+                ok, path, _ = DataSharingManager(data_dir=tmp)._download_encrypted_from_github(
+                    file_type="daily", validate_freshness=False
+                )
+                if not ok or not path:
+                    return None
+                with open(path, "rb") as f:
+                    content = f.read()
+            self._encrypted_daily_bytes = content or None
+            return self._encrypted_daily_bytes
+        except Exception as e:
+            self.logger.debug(f"Encrypted daily download unavailable: {e}")
+            return None
+
     def _check_pickle_exists_remote(self) -> bool:
         """
         Check if the pickle file exists on GitHub repository.
-        Tries dated file first, then falls back to undated stock_data.pkl.
+        Tries the encrypted ``.pkl.enc`` artifacts first (the only thing published now), then the
+        legacy plaintext dated file, then the undated stock_data.pkl.
 
         Returns:
             bool: True if file exists (HTTP 200), False otherwise
         """
         try:
+            if self._fetch_encrypted_daily_bytes():
+                self._using_encrypted = True
+                self._using_fallback_url = False
+                self._using_daily_candles = False
+                return True
+            self._using_encrypted = False
             # Try dated file first
             response = requests.head(self.raw_pickle_url, timeout=10)
             if response.status_code == 200:
@@ -1415,8 +1448,11 @@ class InstrumentDataManager:
         # Determine which URL to use
         url_to_use = self.raw_pickle_url
         local_path = self.local_pickle_path
+        encrypted_content = self._fetch_encrypted_daily_bytes() if getattr(self, '_using_encrypted', True) else None
         
-        if getattr(self, '_using_daily_candles', False):
+        if encrypted_content:
+            url_to_use = "encrypted .pkl.enc artifacts"
+        elif getattr(self, '_using_daily_candles', False):
             url_to_use = self.daily_candles_url
             local_path = Path(Archiver.get_user_data_dir()) / "daily_candles.pkl"
         elif getattr(self, '_using_fallback_url', False):
@@ -1425,10 +1461,15 @@ class InstrumentDataManager:
         
         try:
             self.logger.info(f"Downloading pickle from: {url_to_use}")
-            response = requests.get(url_to_use, timeout=MAX_NETWORK_TIMEOUT)
+            if encrypted_content:
+                response = None
+                content = encrypted_content
+            else:
+                response = requests.get(url_to_use, timeout=MAX_NETWORK_TIMEOUT)
+                content = None
             
             # If dated file fails, try fallback chain
-            if response.status_code != 200 and url_to_use == self.raw_pickle_url:
+            if response is not None and response.status_code != 200 and url_to_use == self.raw_pickle_url:
                 self.logger.info("Dated pickle not found, trying fallback...")
                 url_to_use = self.fallback_pickle_url
                 local_path = self.fallback_local_path
@@ -1441,16 +1482,18 @@ class InstrumentDataManager:
                     local_path = Path(Archiver.get_user_data_dir()) / "daily_candles.pkl"
                     response = requests.get(url_to_use, timeout=MAX_NETWORK_TIMEOUT)
             
-            response.raise_for_status()
+            if response is not None:
+                response.raise_for_status()
+                content = response.content
             
             local_path.parent.mkdir(parents=True, exist_ok=True)
             
             with open(local_path, "wb") as f:
-                f.write(response.content)
+                f.write(content)
             
-            self.logger.info(f"Downloaded {len(response.content)} bytes to {local_path}")
+            self.logger.info(f"Downloaded {len(content)} bytes to {local_path}")
             
-            loaded_data = pickle.loads(response.content)
+            loaded_data = pickle.loads(content)
             
             format_type = self._detect_data_format(loaded_data)
             

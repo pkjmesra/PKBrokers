@@ -25,13 +25,34 @@ def run(dbFactory=None) -> int:
         print("ERROR: SQLite provider was not initialised (no database could be restored)", file=sys.stderr)
         return 1
     applied = db.drainWriteQueue()  # DBManager init already drained once; this catches late arrivals
+    keys_changed = _keys_recently_changed(db)   # sampled now: the connection is closed by the publish below
     db.close()  # flushes the publish
     sync = getattr(db, "sqliteSync", None)
     if getattr(sync, "_dirty", False) is True:  # the push failed: never report success for unpublished data
         print("ERROR: the SQLite database still has unpublished changes after the push", file=sys.stderr)
         return 1
     print(f"db_writer: applied {applied} queued statements (plus any applied at startup)")
+    if keys_changed:
+        # The new data key is published now: have PKScreener rebuild every still-valid OTP PDF (same OTP)
+        # so console users can use it straight away. Best-effort: never fails the writer run.
+        _notify_keys_changed()
     return 0
+
+
+def _keys_recently_changed(db) -> bool:
+    try:
+        from pkbrokers.bot.keyChangeNotifier import keys_recently_changed
+        return bool(keys_recently_changed(db))
+    except Exception:
+        return False
+
+
+def _notify_keys_changed() -> None:
+    try:
+        from pkbrokers.bot.keyChangeNotifier import notify_keys_changed
+        notify_keys_changed("(published by db_writer)")
+    except Exception as e:  # pragma: no cover - notification must never break the writer
+        print(f"db_writer: could not notify PKScreener of the key change: {e}")
 
 
 if __name__ == "__main__":
