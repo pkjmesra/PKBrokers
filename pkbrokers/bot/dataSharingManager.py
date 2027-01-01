@@ -485,10 +485,9 @@ class DataSharingManager:
             http_url = tdu.replace("libsql://", "https://").rstrip("/") + "/v2/pipeline"
             if key_date:
                 stmt = {
-                    "sql": (
-                        "SELECT baseKey, paidKey FROM datakeys "
-                        "ORDER BY CASE WHEN keyDate = ? THEN 0 ELSE 1 END, keyDate DESC LIMIT 1"
-                    ),
+                    # Exact date only: falling back to another day's keys cannot decrypt
+                    # this day's blobs and only produces a misleading "Decryption failed".
+                    "sql": "SELECT baseKey, paidKey FROM datakeys WHERE keyDate = ? LIMIT 1",
                     "args": [{"type": "text", "value": str(key_date)}],
                 }
             else:
@@ -516,8 +515,16 @@ class DataSharingManager:
         """Resolve (baseKey, paidKey) from env, remote DBManager, or Turso HTTPS."""
         env_base = os.environ.get("PK_DATA_BASE_KEY")
         env_paid = os.environ.get("PK_DATA_PAID_KEY")
-        if env_base or env_paid:
+        # Env keys carry no date. Honor them only for the date they were issued for
+        # (PK_DATA_KEY_DATE, YYYY-MM-DD); otherwise stale keys would break every later day.
+        env_date = (os.environ.get("PK_DATA_KEY_DATE") or "").strip()
+        if (env_base or env_paid) and (not key_date or env_date == str(key_date)):
             return env_base, env_paid
+        if env_base or env_paid:
+            self.logger.warning(
+                f"⚠️ Ignoring PK_DATA_*_KEY env keys: PK_DATA_KEY_DATE={env_date or 'unset'} "
+                f"does not match required key date {key_date}"
+            )
         try:
             from PKDevTools.classes.DBManager import DBManager
             db = DBManager()

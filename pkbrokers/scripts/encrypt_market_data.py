@@ -18,17 +18,71 @@ def _dmy_to_ymd(target_date_dmy: str) -> str:
     return datetime.strptime(target_date_dmy, "%d%m%Y").strftime("%Y-%m-%d")
 
 
+_INSERT_KEYS_IF_ABSENT_SQL = (
+    "INSERT INTO datakeys (keyDate, baseKey, paidKey, createdAt) VALUES (?, ?, ?, ?) "
+    "ON CONFLICT(keyDate) DO NOTHING"
+)
+
+
+def _insert_keys_if_absent(db: DBManager, key_date_ymd: str, base_key: str, paid_key: str) -> None:
+    """Insert keys only if no row exists for the date.
+
+    ``DBManager.saveDataKeys`` is an upsert: it would overwrite keys that another
+    process already used to encrypt published blobs, making them undecryptable.
+    """
+    from PKDevTools.classes.PKDateUtilities import PKDateUtilities
+
+    if hasattr(db, "ensureDataKeysSchema"):
+        db.ensureDataKeysSchema()
+    result = db.execute_query(
+        _INSERT_KEYS_IF_ABSENT_SQL,
+        (str(key_date_ymd), str(base_key), str(paid_key), PKDateUtilities.currentDateTime().isoformat()),
+        commit=True,
+    )
+    if result is None:
+        raise RuntimeError(f"Failed to persist daily data keys in DBManager for {key_date_ymd}")
+
+
+def _assert_authoritative_db(db) -> None:
+    """Refuse to mint keys in a throw-away database.
+
+    ``DBManager`` silently falls back to an empty ``local_cache.db`` when libsql or the Turso
+    credentials are missing.  Keys generated there exist nowhere else, so every blob encrypted
+    with them would be undecryptable for the bots.  Only Turso or the explicit
+    ``PK_DB_PROVIDER=sqlite`` file (restored from the encrypted backup) is authoritative.
+    """
+    if not hasattr(db, "libsql_available"):
+        return  # test doubles / non-DBManager stores
+    if getattr(db, "failoverActive", False) and str(os.environ.get("PK_SQLITE_WRITER", "0")).strip().lower() not in ("1", "true", "yes"):
+        raise RuntimeError(
+            "Turso failover is active and this process is not the designated SQLite writer "
+            "(PK_SQLITE_WRITER=1): refusing to create data keys that Turso would never see"
+        )
+    if not (db.libsql_available or getattr(db, "sqlitePath", None)):
+        raise RuntimeError(
+            "No authoritative database (Turso credentials/libsql missing and PK_DB_PROVIDER!=sqlite): "
+            "refusing to create data keys in a local fallback database"
+        )
+
+
 def get_or_create_daily_keys(key_date_ymd: str, db: DBManager = None) -> dict:
-    """Fetch existing (baseKey, paidKey) for ``key_date_ymd``, or generate and persist new ones."""
+    """Fetch existing (baseKey, paidKey) for ``key_date_ymd``, or generate and persist new ones.
+
+    Keys are NEVER overwritten once stored: concurrent producers (bot + workflow)
+    or a transient read failure must not rotate a key that published blobs depend on.
+    After insert-if-absent, the stored row is re-read so all racing writers converge
+    on the same (first-written) keys.
+    """
     db = db or DBManager()
     existing = db.getDataKeys(key_date_ymd)
     if existing and existing.get("baseKey") and existing.get("paidKey"):
         return existing
-    base_key = PKDataCrypto.generateDEK()
-    paid_key = PKDataCrypto.generateDEK()
-    if not db.saveDataKeys(key_date_ymd, base_key, paid_key):
-        raise RuntimeError(f"Failed to persist daily data keys in DBManager for {key_date_ymd}")
-    return {"date": key_date_ymd, "baseKey": base_key, "paidKey": paid_key}
+    _assert_authoritative_db(db)
+    _insert_keys_if_absent(db, key_date_ymd, PKDataCrypto.generateDEK(), PKDataCrypto.generateDEK())
+    stored = db.getDataKeys(key_date_ymd)
+    if not (stored and stored.get("baseKey") and stored.get("paidKey")):
+        raise RuntimeError(f"Could not read back daily data keys for {key_date_ymd}")
+    return stored
 
 
 def _write_atomic(path: str, data: bytes) -> None:

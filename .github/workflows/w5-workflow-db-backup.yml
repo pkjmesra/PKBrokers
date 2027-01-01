@@ -1,0 +1,80 @@
+name: 5. Encrypted DB Backup
+# Disaster-recovery backup of the WHOLE Turso database into ONE AES-256-GCM encrypted SQLite file
+# on the actions-data-download branch. Single writer: only this workflow pushes the backup.
+on:
+  schedule:
+    # Every day at 21:30 IST (16:00 UTC), after the trading day's writes
+    - cron: '0 16 * * *'
+  workflow_dispatch:
+    inputs:
+      maxRowsPerTable:
+        description: 'Abort if any table has more rows than this (guards against a refilled bulk table)'
+        required: false
+        default: '100000'
+        type: string
+
+# Never run two backups at once (single writer => no lost updates / push races)
+concurrency:
+  group: db-backup
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  backup:
+    # Once GitHub is the primary DB (PK_DB_PROVIDER=sqlite) the single writer owns this file: never overwrite it.
+    if: ${{ vars.PK_DB_PROVIDER != 'sqlite' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TDU: ${{ secrets.TDU }}
+      TAT: ${{ secrets.TAT }}
+      PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
+      CI_PAT: ${{ secrets.CI_PAT }}
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+
+    - name: Install
+      run: pip install -e . pkdevtools cryptography requests
+
+    - name: Check required secrets
+      run: |
+        for v in TDU TAT PK_BACKUP_KEY CI_PAT; do
+          if [ -z "${!v}" ]; then echo "::error::Secret $v is not set"; exit 1; fi
+        done
+
+    - name: Clone actions-data-download branch
+      run: |
+        git clone --single-branch --branch actions-data-download --depth 1 \
+          "https://x-access-token:${CI_PAT}@github.com/pkjmesra/PKScreener.git" pkscreener-data
+        mkdir -p pkscreener-data/actions-data-download
+
+    - name: Export + encrypt
+      id: backup
+      run: |
+        python -m pkbrokers.scripts.db_backup --mode backup \
+          --dir pkscreener-data/actions-data-download \
+          --max-rows-per-table "${{ github.event.inputs.maxRowsPerTable || '100000' }}"
+
+    - name: Verify the backup can be restored (decrypt + digest + row counts)
+      run: |
+        python -m pkbrokers.scripts.db_backup --mode verify --dir pkscreener-data/actions-data-download
+
+    - name: Commit and push if changed
+      if: steps.backup.outputs.changed == 'true'
+      working-directory: pkscreener-data
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "actions@github.com"
+        git add -f actions-data-download/pkscreener_data.db.enc actions-data-download/pkscreener_data.manifest.json
+        git commit -m "Encrypted DB backup $(date -u +%Y-%m-%dT%H:%MZ) [skip ci]"
+        for i in 1 2 3; do
+          if git push; then exit 0; fi
+          git pull --rebase origin actions-data-download
+        done
+        echo "::error::Could not push the backup"; exit 1

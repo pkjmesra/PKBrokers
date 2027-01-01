@@ -1,0 +1,35 @@
+name: 6. DB Writer (single writer)
+# The ONLY process that publishes a new generation of the encrypted GitHub-hosted SQLite database.
+# Every other job queues its writes (queue/*.enc); this job applies them in order and publishes.
+# Enable this AFTER setting the repo variable PK_DB_PROVIDER=sqlite and pausing 5. Encrypted DB Backup.
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: db-writer
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  writer:
+    if: ${{ vars.PK_DB_PROVIDER == 'sqlite' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
+      CI_PAT: ${{ secrets.CI_PAT }}
+      PK_DB_PROVIDER: sqlite
+      PK_SQLITE_WRITER: '1'
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+    - name: Install
+      run: pip install -e . pkdevtools cryptography requests
+    - name: Apply write queue and publish
+      run: python -m pkbrokers.scripts.db_writer

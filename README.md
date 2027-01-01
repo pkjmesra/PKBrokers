@@ -818,3 +818,46 @@ downloads the version already on the branch, merges it with the local pkl (`merg
 
 Consumers downloading the branch therefore see the whole session (from the first tick) instead of only the latest window.
 Intraday files keep at most `MAX_INTRADAY_ROWS` (390) rows per symbol, daily files `MAX_DAILY_ROWS` (251).
+
+## Encrypted database backup and disaster recovery
+
+`w5-workflow-db-backup.yml` backs up **every Turso table** (schema, indexes, rows) once a day into a
+single AES-256-GCM encrypted SQLite file on the public `actions-data-download` branch:
+`actions-data-download/pkscreener_data.db.enc` + `pkscreener_data.manifest.json` (row counts, digest,
+no secrets). The workflow is the **only writer** (`concurrency: db-backup`); it commits only when the
+data changed and verifies the backup (decrypt, digest, row counts) on every run.
+
+Secrets (PKBrokers and PKScreener repos): `PK_BACKUP_KEY` (random 256-bit base64url key; also keep an
+offline copy - without it the backup cannot be opened, and it contains the `datakeys` table),
+`TDU`, `TAT`, `CI_PAT`.
+
+Free-tier safety: reads are paged and bounded. The backup **aborts** if a table exceeds
+`--max-rows-per-table` (default 100,000) or the total exceeds 300,000 rows, so a refilled bulk table
+(`DB_TYPE=turso` for tick/history jobs) can neither exhaust Turso reads nor bloat git.
+
+```bash
+# restore into a SQLite file usable as the primary DB
+git clone --depth 1 --branch actions-data-download https://github.com/pkjmesra/PKScreener.git /tmp/pk
+PK_BACKUP_KEY=... python -m pkbrokers.scripts.db_backup --mode restore \
+    --dir /tmp/pk/actions-data-download --out "$PK_SQLITE_PATH"
+# then run services with PK_DB_PROVIDER=sqlite PK_SQLITE_PATH=...
+python -m pkbrokers.scripts.db_backup --mode verify --dir /tmp/pk/actions-data-download
+```
+
+Safety guard: `get_or_create_daily_keys` refuses to create data keys when `DBManager` has silently
+fallen back to its throw-away `local_cache.db` (keys minted there would make published `.pkl.enc`
+files undecryptable). Caution: `PK_DB_PROVIDER=sqlite` with `SqliteGitHubSync` uploads the database
+**unencrypted** to the public branch; do not enable that push path for user data until it is encrypted.
+
+### GitHub as the primary database (write queue)
+
+Set the repo variable `PK_DB_PROVIDER=sqlite` (PKBrokers and PKScreener) to make the encrypted SQLite file on
+`actions-data-download` the primary database. Cutover order: (1) run `w5-workflow-db-backup.yml` once and
+confirm its verify step passes; (2) set `PK_DB_PROVIDER=sqlite`; (3) `w5` then skips itself and
+`w6-workflow-db-writer.yml` (every 10 min, single writer, `PK_SQLITE_WRITER=1`) takes over; (4) keep Turso
+untouched for a week; rollback = delete the variable.
+
+All other jobs are read/queue-only: each committed write is applied to the job's local copy and uploaded
+as an encrypted `queue/*.enc` file; the writer applies the queue in order, idempotently, publishes a new
+generation and deletes the applied files. Other jobs see a change after the next writer run (eventual
+consistency, up to ~10 minutes). Requires a released PKDevTools that contains `SqliteWriteQueue`.

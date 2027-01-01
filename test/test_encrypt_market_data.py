@@ -24,6 +24,16 @@ class _FakeDB:
         self.store[keyDate] = {"date": keyDate, "baseKey": baseKey, "paidKey": paidKey}
         return True
 
+    def ensureDataKeysSchema(self):
+        return True
+
+    def execute_query(self, query, params=None, commit=False):
+        # Emulates INSERT ... ON CONFLICT(keyDate) DO NOTHING
+        assert "DO NOTHING" in query
+        keyDate, baseKey, paidKey, _ = params
+        self.store.setdefault(keyDate, {"date": keyDate, "baseKey": baseKey, "paidKey": paidKey})
+        return object()
+
 
 def test_encrypt_day_pkl_splits_and_encrypts_with_distinct_keys(tmp_path):
     db = _FakeDB()
@@ -85,3 +95,95 @@ def test_encrypt_intraday_and_db_zip_reuse_same_daily_keys(tmp_path):
     assert pickle.loads(
         PKDataCrypto.decryptBytes(intra_blob, keys_after_db["paidKey"], aad=b"2026-12-30:intraday:minute")
     ) == {"INFY": [1, 2, 3]}
+
+def test_get_or_create_never_overwrites_existing_keys_on_transient_read_miss():
+    """A racing/failed read must not rotate keys that published blobs depend on."""
+    db = _FakeDB()
+    first = emd.get_or_create_daily_keys("2027-01-01", db=db)
+
+    real_get = db.getDataKeys
+    calls = {"n": 0}
+
+    def flaky_get(keyDate=None):
+        calls["n"] += 1
+        return None if calls["n"] == 1 else real_get(keyDate)
+
+    db.getDataKeys = flaky_get
+    second = emd.get_or_create_daily_keys("2027-01-01", db=db)
+    assert second["baseKey"] == first["baseKey"]
+    assert second["paidKey"] == first["paidKey"]
+
+
+def test_turso_key_lookup_is_exact_date_only(monkeypatch):
+    from unittest.mock import MagicMock, patch
+    from pkbrokers.bot.dataSharingManager import DataSharingManager
+
+    captured = {}
+
+    def fake_post(url, json=None, **kw):
+        captured["sql"] = json["requests"][0]["stmt"]["sql"]
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"results": [{"response": {"result": {"rows": []}}}]}
+        return resp
+
+    monkeypatch.setenv("TDU", "libsql://x.example")
+    monkeypatch.setenv("TAT", "t")
+    mgr = DataSharingManager.__new__(DataSharingManager)
+    mgr.logger = MagicMock()
+    with patch("pkbrokers.bot.dataSharingManager.requests.post", fake_post):
+        assert mgr._fetch_datakeys_turso_http(key_date="2027-01-01") == (None, None)
+    assert "WHERE keyDate = ?" in captured["sql"]
+    assert "ORDER BY" not in captured["sql"]
+
+
+def test_env_keys_only_used_for_matching_date(monkeypatch):
+    from unittest.mock import MagicMock
+    from pkbrokers.bot.dataSharingManager import DataSharingManager
+
+    mgr = DataSharingManager.__new__(DataSharingManager)
+    mgr.logger = MagicMock()
+    mgr._fetch_datakeys_turso_http = MagicMock(return_value=("tb", "tp"))
+    monkeypatch.setenv("PK_DATA_BASE_KEY", "eb")
+    monkeypatch.setenv("PK_DATA_PAID_KEY", "ep")
+    monkeypatch.delenv("PK_DATA_KEY_DATE", raising=False)
+    monkeypatch.setitem(__import__("sys").modules, "PKDevTools.classes.DBManager", MagicMock(DBManager=MagicMock(side_effect=RuntimeError)))
+
+    # No date given: legacy behaviour
+    assert mgr._resolve_data_keys(None) == ("eb", "ep")
+    # Date given but env has no/other date: ignored, falls through to Turso
+    assert mgr._resolve_data_keys("2027-01-01") == ("tb", "tp")
+    monkeypatch.setenv("PK_DATA_KEY_DATE", "2026-12-31")
+    assert mgr._resolve_data_keys("2027-01-01") == ("tb", "tp")
+    # Matching date: used
+    monkeypatch.setenv("PK_DATA_KEY_DATE", "2027-01-01")
+    assert mgr._resolve_data_keys("2027-01-01") == ("eb", "ep")
+
+
+def test_refuses_to_create_keys_in_local_fallback_db():
+    class _LocalFallback(_FakeDB):
+        libsql_available = False
+        sqlitePath = None
+
+    db = _LocalFallback()
+    with pytest.raises(RuntimeError, match="authoritative"):
+        emd.get_or_create_daily_keys("2027-01-01", db=db)
+    assert db.store == {}
+
+    class _OwnSqlite(_FakeDB):
+        libsql_available = False
+        sqlitePath = "/x/pkscreener_data.db"
+
+    assert emd.get_or_create_daily_keys("2027-01-01", db=_OwnSqlite())["baseKey"]
+
+
+def test_refuses_to_create_keys_during_failover_unless_designated_writer(monkeypatch):
+    class _Failover(_FakeDB):
+        libsql_available = False
+        sqlitePath = "/x/pkscreener_data.db"
+        failoverActive = True
+
+    monkeypatch.delenv("PK_SQLITE_WRITER", raising=False)
+    with pytest.raises(RuntimeError, match="failover"):
+        emd.get_or_create_daily_keys("2027-01-01", db=_Failover())
+    monkeypatch.setenv("PK_SQLITE_WRITER", "1")
+    assert emd.get_or_create_daily_keys("2027-01-01", db=_Failover())["baseKey"]

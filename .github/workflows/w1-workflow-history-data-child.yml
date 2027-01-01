@@ -124,6 +124,7 @@ jobs:
         TURSO_TOKEN: ${{ secrets.TURSO_TOKEN }}
         TDU: ${{ secrets.TDU }}
         TAT: ${{ secrets.TAT }}
+        PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
         MCU: ${{ secrets.MCU }}
         MCAP: ${{ secrets.MCAP }}
         MCL: ${{ secrets.MCL }}
@@ -409,6 +410,7 @@ jobs:
       env:
         TDU: ${{ secrets.TDU }}
         TAT: ${{ secrets.TAT }}
+        PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
         PK_PLAN_SIGNING_KEY: ${{ secrets.PK_PLAN_SIGNING_KEY }}
         PK_PLAN_PUBLIC_KEY: ${{ secrets.PK_PLAN_PUBLIC_KEY }}
       run: |
@@ -527,6 +529,7 @@ jobs:
       env:
         TDU: ${{ secrets.TDU }}
         TAT: ${{ secrets.TAT }}
+        PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
       run: |
         cd pkbrokers/kite/examples/
         
@@ -620,6 +623,7 @@ jobs:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         TDU: ${{ secrets.TDU }}
         TAT: ${{ secrets.TAT }}
+        PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
         PK_PLAN_SIGNING_KEY: ${{ secrets.PK_PLAN_SIGNING_KEY }}
         PK_PLAN_PUBLIC_KEY: ${{ secrets.PK_PLAN_PUBLIC_KEY }}
       run: |
@@ -1108,6 +1112,7 @@ jobs:
         RETRY_COUNT: ${{ inputs.retry_count || 0 }}
         TDU: ${{ secrets.TDU }}
         TAT: ${{ secrets.TAT }}
+        PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
         PK_PLAN_SIGNING_KEY: ${{ secrets.PK_PLAN_SIGNING_KEY }}
         PK_PLAN_PUBLIC_KEY: ${{ secrets.PK_PLAN_PUBLIC_KEY }}
       run: |
@@ -1196,6 +1201,7 @@ jobs:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         TDU: ${{ secrets.TDU }}
         TAT: ${{ secrets.TAT }}
+        PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
         PK_PLAN_SIGNING_KEY: ${{ secrets.PK_PLAN_SIGNING_KEY }}
         PK_PLAN_PUBLIC_KEY: ${{ secrets.PK_PLAN_PUBLIC_KEY }}
       run: |
@@ -1513,6 +1519,7 @@ jobs:
         TURSO_TOKEN: ${{ secrets.TURSO_TOKEN }}
         TDU: ${{ secrets.TDU }}
         TAT: ${{ secrets.TAT }}
+        PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
         MCU: ${{ secrets.MCU }}
         MCAP: ${{ secrets.MCAP }}
         MCL: ${{ secrets.MCL }}
@@ -1672,6 +1679,7 @@ jobs:
         TURSO_TOKEN: ${{ secrets.TURSO_TOKEN }}
         TDU: ${{ secrets.TDU }}
         TAT: ${{ secrets.TAT }}
+        PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
         MCU: ${{ secrets.MCU }}
         MCAP: ${{ secrets.MCAP }}
         MCL: ${{ secrets.MCL }}
@@ -1701,6 +1709,7 @@ jobs:
         TURSO_TOKEN='$TURSO_TOKEN'
         TDU='$TDU'
         TAT='$TAT'
+        PK_BACKUP_KEY='$PK_BACKUP_KEY'
         MCU='$MCU'
         MCAP='$MCAP'
         MCL='$MCL'
@@ -1790,6 +1799,7 @@ jobs:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         TDU: ${{ secrets.TDU }}
         TAT: ${{ secrets.TAT }}
+        PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
         PK_PLAN_SIGNING_KEY: ${{ secrets.PK_PLAN_SIGNING_KEY }}
         PK_PLAN_PUBLIC_KEY: ${{ secrets.PK_PLAN_PUBLIC_KEY }}
       run: |
@@ -1840,13 +1850,9 @@ jobs:
             stock_dict = pickle.load(f)
         base_dict, delta_dict, latest_ymd = PKDataCrypto.splitBaseAndDelta(stock_dict)
         key_ymd = latest_ymd or datetime.strptime(target_dmy, "%d%m%Y").strftime("%Y-%m-%d")
+        from pkbrokers.scripts.encrypt_market_data import get_or_create_daily_keys
         db = DBManager()
-        keys = db.getDataKeys(key_ymd)
-        if not keys:
-            base_k, paid_k = PKDataCrypto.generateDEK(), PKDataCrypto.generateDEK()
-            if not db.saveDataKeys(key_ymd, base_k, paid_k):
-                raise RuntimeError(f"Failed to save datakeys for {key_ymd}")
-            keys = {"date": key_ymd, "baseKey": base_k, "paidKey": paid_k}
+        keys = get_or_create_daily_keys(key_ymd, db=db)
         base_blob = PKDataCrypto.encryptPickle(base_dict, keys["baseKey"], aad=f"{key_ymd}:base".encode())
         delta_blob = PKDataCrypto.encryptPickle(delta_dict, keys["paidKey"], aad=f"{key_ymd}:delta".encode())
         for fname, blob in [
