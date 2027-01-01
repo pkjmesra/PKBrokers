@@ -2144,6 +2144,15 @@ class DataSharingManager:
             return False, f"max rows per instrument {max_rows} < {INTRADAY_MIN_ROWS_PER_INSTRUMENT}"
         return True, f"{len(data)} instruments, max_rows>={max_rows}"
 
+    @staticmethod
+    def _replace_undecryptable_allowed() -> bool:
+        """Opt-in (PK_REPLACE_UNDECRYPTABLE=1): overwrite a published .pkl.enc that no current key opens.
+
+        Off by default so a transient wrong-key lookup can never destroy good data. Use it once to
+        repair a day whose keys were lost (the old file is unrecoverable anyway).
+        """
+        return os.environ.get("PK_REPLACE_UNDECRYPTABLE", "").strip() == "1"
+
     def _fetch_remote_github_file(self, api_base: str, branch_name: str, headers: dict, remote_path: str) -> Tuple[Optional[str], Optional[bytes], int]:
         """Return (sha, raw_bytes, status_code) for a file on GitHub without overwriting."""
         get_url = f"{api_base}/contents/{remote_path}?ref={branch_name}"
@@ -2278,18 +2287,26 @@ class DataSharingManager:
                         api_base, branch_name, headers, base_remote
                     )
                     if base_status == 200 and remote_base_bytes:
-                        remote_daily = PKDataCrypto.decryptPickle(
-                            remote_base_bytes, keys["baseKey"], aad=f"{key_date_ymd}:base".encode("utf-8")
-                        )
-                        _, remote_delta_bytes, delta_status = self._fetch_remote_github_file(
-                            api_base, branch_name, headers, delta_remote
-                        )
-                        if delta_status == 200 and remote_delta_bytes:
-                            remote_delta = PKDataCrypto.decryptPickle(
-                                remote_delta_bytes, keys["paidKey"], aad=f"{key_date_ymd}:delta".encode("utf-8")
+                        try:
+                            remote_daily = PKDataCrypto.decryptPickle(
+                                remote_base_bytes, keys["baseKey"], aad=f"{key_date_ymd}:base".encode("utf-8")
                             )
-                            remote_daily = PKDataCrypto.mergeBaseAndDelta(remote_daily, remote_delta)
-                        local_daily = self.merge_pkl_dicts(remote_daily, local_daily, is_intraday=False)
+                            _, remote_delta_bytes, delta_status = self._fetch_remote_github_file(
+                                api_base, branch_name, headers, delta_remote
+                            )
+                            if delta_status == 200 and remote_delta_bytes:
+                                remote_delta = PKDataCrypto.decryptPickle(
+                                    remote_delta_bytes, keys["paidKey"], aad=f"{key_date_ymd}:delta".encode("utf-8")
+                                )
+                                remote_daily = PKDataCrypto.mergeBaseAndDelta(remote_daily, remote_delta)
+                            local_daily = self.merge_pkl_dicts(remote_daily, local_daily, is_intraday=False)
+                        except Exception as dec_err:
+                            if not self._replace_undecryptable_allowed():
+                                raise
+                            self.logger.warning(
+                                f"⚠️ Existing {base_remote} cannot be decrypted ({dec_err}); "
+                                "PK_REPLACE_UNDECRYPTABLE=1, replacing it with today's local data"
+                            )
                     elif base_status not in (200, 404):
                         self.logger.warning(
                             f"⚠️ Unexpected status {base_status} checking {base_remote}; skipping daily commit"
@@ -2351,11 +2368,18 @@ class DataSharingManager:
                                 remote_intraday, local_intraday, is_intraday=True
                             )
                         except Exception as merge_err:
-                            self.logger.warning(
-                                f"⚠️ Could not decrypt/merge existing {intraday_remote}: {merge_err}; "
-                                "skipping intraday commit to avoid overwriting existing data"
-                            )
-                            local_intraday = None
+                            if self._replace_undecryptable_allowed():
+                                self.logger.warning(
+                                    f"⚠️ Existing {intraday_remote} cannot be decrypted ({merge_err}); "
+                                    "PK_REPLACE_UNDECRYPTABLE=1, replacing it with today's local data"
+                                )
+                            else:
+                                self.logger.warning(
+                                    f"⚠️ Could not decrypt/merge existing {intraday_remote}: {merge_err}; "
+                                    "skipping intraday commit to avoid overwriting existing data "
+                                    "(set PK_REPLACE_UNDECRYPTABLE=1 to replace a file that no key can open)"
+                                )
+                                local_intraday = None
                     elif status not in (200, 404):
                         self.logger.warning(
                             f"⚠️ Unexpected status {status} checking {intraday_remote}; skipping intraday commit"

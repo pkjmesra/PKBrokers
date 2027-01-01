@@ -443,7 +443,7 @@ jobs:
         if [ "$CLEAN_OLD_DATED_PKLS" = "true" ] &&
            [ "$DATED_DAILY_VALID" = "true" ] &&
            [ "$DATED_INTRADAY_VALID" = "true" ]; then
-          echo "Removing previous market-date PKLs after today's files were validated..."
+          echo "Removing previous market-date DAILY PKLs (intraday files are always kept) after today's files were validated..."
           python3 - "$ARCHIVE_DATE_STR" <<'PY'
         import os
         import re
@@ -451,9 +451,9 @@ jobs:
 
         directory = "pkscreener-data/actions-data-download"
         current_date = sys.argv[1]
-        dated_pkl = re.compile(
-            r"(?:stock_data|intraday_stock_data)_(\d{8})\.pkl"
-        )
+        # Intraday files (intraday_stock_data_<DDMMYYYY>.pkl and .pkl.enc) are NEVER removed:
+        # one file per trading day is kept so intraday analysis can be re-run for any past day.
+        dated_pkl = re.compile(r"stock_data_(\d{8})\.pkl")
         removed = 0
 
         for name in os.listdir(directory):

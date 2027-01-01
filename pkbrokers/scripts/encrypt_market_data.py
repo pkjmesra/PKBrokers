@@ -65,6 +65,31 @@ def _assert_authoritative_db(db) -> None:
         )
 
 
+def _default_db():
+    """``DBManager`` that also honours TDU/TAT passed only as environment variables.
+
+    ``DBManager`` reads the Turso credentials from ``.env.dev``; a workflow step that ``cd``s away
+    from the workspace root never finds it, and the database silently degrades to a local
+    throw-away file.  Older PKDevTools releases lack the environment fallback, so apply it here.
+    """
+    db = DBManager()
+    url, token = os.environ.get("TDU"), os.environ.get("TAT")
+    if (
+        hasattr(db, "libsql_available")
+        and not db.libsql_available
+        and not getattr(db, "sqlitePath", None)
+        and url
+        and token
+    ):
+        try:
+            import libsql  # noqa: F401
+
+            db.url, db.token, db.libsql_available = url, token, True
+        except ImportError:
+            pass
+    return db
+
+
 def get_or_create_daily_keys(key_date_ymd: str, db: DBManager = None) -> dict:
     """Fetch existing (baseKey, paidKey) for ``key_date_ymd``, or generate and persist new ones.
 
@@ -73,7 +98,7 @@ def get_or_create_daily_keys(key_date_ymd: str, db: DBManager = None) -> dict:
     After insert-if-absent, the stored row is re-read so all racing writers converge
     on the same (first-written) keys.
     """
-    db = db or DBManager()
+    db = db or _default_db()
     existing = db.getDataKeys(key_date_ymd)
     if existing and existing.get("baseKey") and existing.get("paidKey"):
         return existing
@@ -176,7 +201,7 @@ def encrypt_db_zip(src_zip: str, dst_enc: str, target_date_dmy: str, period: str
 def decrypt_db_zip(src_enc: str, dst_zip: str, target_date_dmy: str, period: str, db: DBManager = None) -> None:
     """Decrypt instrument_history_*.db.zip.enc for CI cache reuse."""
     key_date_ymd = _dmy_to_ymd(target_date_dmy)
-    db = db or DBManager()
+    db = db or _default_db()
     keys = db.getDataKeys(key_date_ymd)
     if not keys or not keys.get("paidKey"):
         raise RuntimeError(f"No data key found in DBManager for {key_date_ymd}")

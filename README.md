@@ -819,6 +819,19 @@ downloads the version already on the branch, merges it with the local pkl (`merg
 Consumers downloading the branch therefore see the whole session (from the first tick) instead of only the latest window.
 Intraday files keep at most `MAX_INTRADAY_ROWS` (390) rows per symbol, daily files `MAX_DAILY_ROWS` (251).
 
+## Retention: one intraday file per trading day
+
+`w0-workflow-ticks-update.yml` removes only superseded plaintext `stock_data_<DDMMYYYY>.pkl` files. Intraday files
+(`intraday_stock_data_<DDMMYYYY>.pkl` / `.pkl.enc`) are **never** deleted, so any earlier day's intraday analysis can be
+replayed as long as the encrypted file is on the branch.
+
+If a published `.pkl.enc` can no longer be opened with the key of record (for example after keys were lost), the commit step
+skips it rather than overwrite data it cannot read. To repair such a day once, run the producer with
+`PK_REPLACE_UNDECRYPTABLE=1`: the unreadable file is replaced by the local data. Leave it unset otherwise.
+
+`download_historical_pkl` (generate_pkl_from_ticks) first tries the legacy plaintext files and then falls back to the
+encrypted daily artifacts, since plaintext `.pkl` files are no longer published.
+
 ## Encrypted database backup and disaster recovery
 
 `w5-workflow-db-backup.yml` backs up **every Turso table** (schema, indexes, rows) once a day into a

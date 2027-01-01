@@ -118,6 +118,8 @@ class TestPKTickBotDataFlow:
         assert path is None
         assert stale_seconds == 0
         urls = [call.args[0] for call in mock_get.call_args_list]
+        assert "data_manifest.json" in urls[0]             # encrypted path first, then the legacy plaintext candidates
+        urls = [u for u in urls if "data_manifest.json" not in u]
         assert "/actions-data-download/actions-data-download/stock_data_" in urls[0]
         assert "/actions-data-download/results/Data/stock_data_" in urls[1]
 
@@ -651,57 +653,50 @@ class TestCommitPklFiles:
             assert result == False
 
     def test_dated_intraday_pkl_uses_intraday_size_threshold(self, monkeypatch):
-        """A valid intraday file must not be checked against the daily threshold."""
+        """A dated intraday file is gated by the intraday minimum (not the daily one) and is only ever
+        published encrypted (.pkl.enc), one file per trading day."""
+        import pandas as pd
         import requests
+        import pkbrokers.bot.dataSharingManager as dsm
         from PKDevTools.classes import Archiver
-        from pkbrokers.bot.dataSharingManager import (
-            DataSharingManager,
-            INTRADAY_PKL_MIN_SIZE,
-        )
+        from PKDevTools.classes.PKDataCrypto import PKDataCrypto
+        from pkbrokers.bot.dataSharingManager import DataSharingManager
 
         monkeypatch.setenv("CI_PAT", "test-token")
+        keys = {"date": "2026-12-16", "baseKey": PKDataCrypto.generateDEK(), "paidKey": PKDataCrypto.generateDEK()}
+        frame = pd.DataFrame({"Open": [1.0], "High": [1.0], "Low": [1.0], "Close": [1.0], "Volume": [1]},
+                             index=pd.DatetimeIndex(["2026-12-16 09:15:00+05:30"]))
         with tempfile.TemporaryDirectory() as tmpdir:
             data_mgr = DataSharingManager(data_dir=tmpdir)
-            dated_intraday = os.path.join(
-                tmpdir, "intraday_stock_data_16122026.pkl"
-            )
+            monkeypatch.setattr(data_mgr, "is_commit_window_open", lambda *a, **k: True)
+            monkeypatch.setattr(data_mgr, "_validate_intraday_pkl_dict", lambda d: (True, "ok"))
+            dated_intraday = os.path.join(tmpdir, "intraday_stock_data_16122026.pkl")
             with open(dated_intraday, "wb") as file:
-                file.write(b"x" * int(1.08 * 1024 * 1024))
-            assert os.path.getsize(dated_intraday) > INTRADAY_PKL_MIN_SIZE
+                pickle.dump({"AAA": frame}, file)
+            size = os.path.getsize(dated_intraday)
 
-            with patch.object(
-                Archiver,
-                "afterMarketStockDataExists",
-                return_value=(True, "stock_data_16122026.pkl"),
-            ), patch.object(
-                requests,
-                "get",
-                return_value=Mock(status_code=404),
-            ), patch.object(
-                requests,
-                "put",
-                return_value=Mock(status_code=201),
-            ) as mock_put:
-                result = data_mgr.commit_pkl_files()
+            def commit():
+                with patch.object(Archiver, "afterMarketStockDataExists",
+                                  return_value=(True, "stock_data_16122026.pkl")), \
+                     patch("PKDevTools.classes.DBManager.DBManager",
+                           return_value=Mock(libsql_available=True, sqlitePath=None)), \
+                     patch("pkbrokers.scripts.encrypt_market_data.get_or_create_daily_keys", return_value=keys), \
+                     patch.object(requests, "get", return_value=Mock(status_code=404)), \
+                     patch.object(requests, "put", return_value=Mock(status_code=201)) as mock_put:
+                    return data_mgr.commit_pkl_files(), mock_put
 
-        assert result is True
-        assert mock_put.call_args.args[0].endswith(
-            "/actions-data-download/intraday_stock_data_16122026.pkl"
-        )
+            monkeypatch.setattr(dsm, "INTRADAY_PKL_MIN_SIZE", size + 1)   # just below the minimum: skipped
+            ok, mock_put = commit()
+            assert ok is False and not mock_put.called
+
+            monkeypatch.setattr(dsm, "INTRADAY_PKL_MIN_SIZE", 1)          # far below the 20 MB daily minimum
+            ok, mock_put = commit()
+
+        assert ok is True
+        pushed = [c.args[0] for c in mock_put.call_args_list]
+        assert any(u.endswith("/actions-data-download/intraday_stock_data_16122026.pkl.enc") for u in pushed)
+        assert not any(u.endswith(".pkl") for u in pushed)               # never plaintext
 
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
-
-
-
-
-
-
-
-
-
-
-
-
-

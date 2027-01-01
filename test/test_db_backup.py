@@ -84,7 +84,7 @@ def test_encrypted_file_has_no_plaintext_and_wrong_key_fails(source, key, tmp_pa
     bk.run_backup(_FakeTurso(source), out, key)
     blob = open(os.path.join(out, bk.ENC_NAME), "rb").read()
     assert PKDataCrypto.isEncryptedPayload(blob)
-    assert b"u1" not in blob and b"SQLite format" not in blob
+    assert b"9233357289" not in blob and b"SQLite format" not in blob  # (2-byte markers match random ciphertext by chance)
     with pytest.raises(bk.BackupError, match="Cannot decrypt"):
         bk.run_restore(out, str(tmp_path / "x.db"), PKDataCrypto.generateDEK())
     assert not os.path.exists(str(tmp_path / "x.db"))

@@ -473,7 +473,16 @@ class TestKiteTokenWatcher(TestCase):
 
                 # Create watcher with test tokens
                 watcher = KiteTokenWatcher(tokens=[1234, 5678], client=mock_ws_instance)
-                watcher.watch()
+                # Hermetic: no real JSON-writer process / ticks.json under results/, no DB, no exporter
+                watcher.json_writer = MagicMock()
+                try:
+                    with patch.object(watcher, "_get_database", return_value=None), \
+                            patch("pkbrokers.kite.kiteTokenWatcher.TickHealthMonitor"), \
+                            patch.object(watcher, "_start_periodic_intraday_export"), \
+                            patch("pkbrokers.kite.kiteTokenWatcher.time.sleep"):
+                        watcher.watch(test_mode=True)
+                finally:
+                    watcher._shutdown_event.set()
 
                 # # Verify client was created with expected arguments
                 # mock_ws_client.assert_called_once_with(

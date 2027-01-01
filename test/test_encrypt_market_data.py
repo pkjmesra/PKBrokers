@@ -187,3 +187,27 @@ def test_refuses_to_create_keys_during_failover_unless_designated_writer(monkeyp
         emd.get_or_create_daily_keys("2027-01-01", db=_Failover())
     monkeypatch.setenv("PK_SQLITE_WRITER", "1")
     assert emd.get_or_create_daily_keys("2027-01-01", db=_Failover())["baseKey"]
+
+
+def test_default_db_applies_env_credentials_when_dotenv_was_not_found(monkeypatch):
+    """A step that cd'd away from .env.dev still has TDU/TAT as env vars: they must be used."""
+    import sys
+    import types
+
+    from pkbrokers.scripts import encrypt_market_data as em
+
+    class FakeDB:
+        libsql_available = False
+        sqlitePath = None
+        url = token = None
+
+    monkeypatch.setattr(em, "DBManager", FakeDB)
+    monkeypatch.setitem(sys.modules, "libsql", types.ModuleType("libsql"))
+    monkeypatch.setenv("TDU", "libsql://example")
+    monkeypatch.setenv("TAT", "tok")
+    db = em._default_db()
+    assert db.libsql_available and db.url == "libsql://example" and db.token == "tok"
+    assert em._assert_authoritative_db(db) is None
+
+    monkeypatch.delenv("TAT")
+    assert em._default_db().libsql_available is False

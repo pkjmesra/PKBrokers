@@ -189,7 +189,9 @@ class TestKiteInstruments(unittest.TestCase):
             user_id="AB12345",
             token_batches=[selected_tokens],
         )
-        self.assertEqual([len(batch) for batch in client.token_batches], [500])
+        # NIFTY 50 and SENSEX are always subscribed (first), so 500 stocks + 2 indices = 2 batches
+        self.assertEqual([len(batch) for batch in client.token_batches], [500, 2])
+        self.assertEqual(client.token_batches[0][:2], [256265, 265])
 
     def test_symbol_lookup_fallback_splits_all_instruments_across_process_batches(self):
         self.instruments._get_nse_trading_symbols = MagicMock(return_value=[])
@@ -220,10 +222,10 @@ class TestKiteInstruments(unittest.TestCase):
             user_id="AB12345",
             token_batches=[tokens],
         )
-        self.assertEqual([len(batch) for batch in client.token_batches], [500] * 20 + [334])
+        self.assertEqual([len(batch) for batch in client.token_batches], [500] * 20 + [336])  # +2 index tokens
         self.assertEqual(
             {token for batch in client.token_batches for token in batch},
-            set(tokens),
+            set(tokens) | {256265, 265},
         )
 
     def test_store_instruments(self):

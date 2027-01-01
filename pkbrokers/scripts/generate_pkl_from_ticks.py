@@ -466,6 +466,42 @@ def calculate_missing_trading_days(data: Dict, verbose: bool = True) -> int:
         return 5  # Default
 
 
+def _has_enough_history(data: Dict, verbose: bool = True, min_rows: int = 248) -> bool:
+    """True if a sample blue-chip in ``data`` has at least ``min_rows`` rows (about a trading year)."""
+    for sym in ['RELIANCE', 'TCS', 'INFY', 'HDFCBANK', 'ICICIBANK']:
+        if sym in data:
+            sym_data = data[sym]
+            if isinstance(sym_data, dict) and 'data' in sym_data:
+                row_count = len(sym_data.get('data', []))
+            elif hasattr(sym_data, '__len__'):
+                row_count = len(sym_data)
+            else:
+                row_count = 0
+            if row_count >= min_rows:
+                log(f"✅ Data quality check passed: {sym} has {row_count} rows", verbose)
+                return True
+            log(f"⚠️ Data quality issue: {sym} has only {row_count} rows (need {min_rows}+)", verbose)
+    return False
+
+
+def _download_encrypted_daily(verbose: bool = True) -> Optional[Dict]:
+    """Latest daily data from the encrypted ``.pkl.enc`` artifacts (the plaintext .pkl is no longer published)."""
+    try:
+        import tempfile
+        from pkbrokers.bot.dataSharingManager import DataSharingManager
+        with tempfile.TemporaryDirectory(prefix="hist-enc-") as tmp:
+            manager = DataSharingManager(data_dir=tmp)
+            ok, path, _ = manager._download_encrypted_from_github(file_type="daily", validate_freshness=False)
+            if not ok or not path:
+                return None
+            with open(path, "rb") as f:
+                data = pickle.load(f)
+        return data if isinstance(data, dict) and data else None
+    except Exception as e:
+        log(f"⚠️ Encrypted daily download failed: {e}", verbose)
+        return None
+
+
 def download_historical_pkl(verbose: bool = True, past_offset: int = 30) -> Tuple[Optional[Dict], int]:
     """
     Download the most recent historical pkl from GitHub.
@@ -509,29 +545,7 @@ def download_historical_pkl(verbose: bool = True, past_offset: int = 30) -> Tupl
                     if response.status_code == 200 and len(response.content) > 1000000:  # > 1MB
                         data = pickle.loads(response.content)
                         if isinstance(data, dict) and len(data) >= 100:
-                            # Validate data quality - check rows per stock
-                            sample_symbols = ['RELIANCE', 'TCS', 'INFY', 'HDFCBANK', 'ICICIBANK']
-                            min_rows = 248  # Increased from 100 to 248 for better quality (approx 248 is full year)
-                            
-                            rows_ok = False
-                            for sym in sample_symbols:
-                                if sym in data:
-                                    sym_data = data[sym]
-                                    if isinstance(sym_data, dict) and 'data' in sym_data:
-                                        row_count = len(sym_data.get('data', []))
-                                    elif hasattr(sym_data, '__len__'):
-                                        row_count = len(sym_data)
-                                    else:
-                                        row_count = 0
-                                    
-                                    if row_count >= min_rows:
-                                        rows_ok = True
-                                        log(f"✅ Data quality check passed: {sym} has {row_count} rows", verbose)
-                                        break
-                                    else:
-                                        log(f"⚠️ Data quality issue: {sym} has only {row_count} rows (need {min_rows}+)", verbose)
-                            
-                            if not rows_ok:
+                            if not _has_enough_history(data, verbose):
                                 log(f"⚠️ Skipping {url} - insufficient historical data", verbose)
                                 continue
                             
@@ -547,6 +561,14 @@ def download_historical_pkl(verbose: bool = True, past_offset: int = 30) -> Tupl
                 except Exception as e:
                     continue
     
+    # The branch now publishes only encrypted artifacts: fall back to them (keys come from the key store).
+    data = _download_encrypted_daily(verbose)
+    if data and len(data) >= 100 and _has_enough_history(data, verbose):
+        actual_missing = calculate_missing_trading_days(data, verbose)
+        if actual_missing <= 20:
+            log(f"✅ Downloaded encrypted historical pkl: {len(data)} instruments", verbose)
+            return data, actual_missing
+
     log("❌ Could not download historical pkl from GitHub", verbose)
     return None, 0
 

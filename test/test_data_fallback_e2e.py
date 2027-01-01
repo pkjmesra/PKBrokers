@@ -88,6 +88,7 @@ class TestDataFallbackE2E(unittest.TestCase):
             )
         }
         mock_get.side_effect = [
+            MagicMock(status_code=404, content=b""),  # data_manifest.json: no encrypted data -> legacy plaintext fallback
             *[MagicMock(status_code=404, content=b"") for _ in range(6)],
             MagicMock(status_code=200, content=pickle.dumps(sample_data)),
         ]
@@ -108,8 +109,9 @@ class TestDataFallbackE2E(unittest.TestCase):
 
         self.assertTrue(success)
         self.assertTrue(os.path.exists(file_path))
-        first_url = mock_get.call_args_list[0].args[0]
-        seventh_url = mock_get.call_args_list[6].args[0]
+        urls = [c.args[0] for c in mock_get.call_args_list]
+        self.assertIn("data_manifest.json", urls[0])       # the encrypted path is tried first
+        first_url, seventh_url = urls[1], urls[7]
         self.assertIn("stock_data_16122026.pkl", first_url)
         self.assertIn("stock_data_15122026.pkl", seventh_url)
 
@@ -394,16 +396,3 @@ class TestTriggerHistoryDownload(unittest.TestCase):
 
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])
-
-
-
-
-
-
-
-
-
-
-
-
-

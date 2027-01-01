@@ -4,8 +4,8 @@ gitpython #>=3.1.43
 # libsql==0.1.6
 numpy==1.26.4
 pandas==2.2.3
-PKDevTools>=0.13.20270101.377
-PKNSETools>=0.1.20270101.158
+PKDevTools>=0.13.20270101.378
+PKNSETools>=0.1.20270101.160
 pygithub
 pyotp
 python-telegram-bot[all]>=13.4,<20.0

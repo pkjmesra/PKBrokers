@@ -231,34 +231,50 @@ class TestDownloadFunctions:
     
     @patch('pkbrokers.scripts.generate_pkl_from_ticks.requests.get')
     def test_download_historical_pkl_success(self, mock_get):
-        """Test successful download of historical pkl."""
+        """Test successful download of historical pkl (>1 MB, >=248 rows for a sample stock, fresh)."""
+        from PKDevTools.classes.PKDateUtilities import PKDateUtilities
         from pkbrokers.scripts.generate_pkl_from_ticks import download_historical_pkl
-        
-        # Create mock pkl data - must be > 1MB for the check to pass
-        # Create larger dataset to exceed 1MB threshold
+
+        end = pd.Timestamp(PKDateUtilities.tradingDate())
+        index = pd.date_range(end=end, periods=260, freq="B")
         mock_data = {}
         for i in range(500):
             mock_data[f"STOCK{i}"] = pd.DataFrame({
-                "Open": [2400.0 + i] * 100,
-                "High": [2420.0 + i] * 100,
-                "Low": [2380.0 + i] * 100,
-                "Close": [2410.0 + i] * 100,
-                "Volume": [8000 + i] * 100
-            }, index=pd.date_range("2025-01-01", periods=100, freq="D"))
-        
-        pkl_bytes = pickle.dumps(mock_data)
-        
-        # Mock successful response
+                "Open": [2400.0 + i] * 260, "High": [2420.0 + i] * 260, "Low": [2380.0 + i] * 260,
+                "Close": [2410.0 + i] * 260, "Volume": [8000 + i] * 260}, index=index)
+        mock_data["RELIANCE"] = mock_data["STOCK0"].copy()
+
         mock_response = Mock()
         mock_response.status_code = 200
-        mock_response.content = pkl_bytes
+        mock_response.content = pickle.dumps(mock_data)
         mock_get.return_value = mock_response
-        
-        result = download_historical_pkl(verbose=False)
-        
+
+        result, missing = download_historical_pkl(verbose=False)
+
         assert result is not None
         assert len(result) >= 100  # Should have multiple instruments
-    
+        assert missing <= 20
+
+    @patch('pkbrokers.scripts.generate_pkl_from_ticks._download_encrypted_daily', return_value=None)
+    @patch('pkbrokers.scripts.generate_pkl_from_ticks.requests.get')
+    def test_download_historical_pkl_returns_none_when_nothing_is_published(self, mock_get, _enc):
+        from pkbrokers.scripts.generate_pkl_from_ticks import download_historical_pkl
+        mock_get.return_value = Mock(status_code=404, content=b"")
+        assert download_historical_pkl(verbose=False, past_offset=2) == (None, 0)
+
+    @patch('pkbrokers.scripts.generate_pkl_from_ticks._download_encrypted_daily')
+    @patch('pkbrokers.scripts.generate_pkl_from_ticks.requests.get')
+    def test_download_historical_pkl_falls_back_to_encrypted_artifacts(self, mock_get, enc):
+        from PKDevTools.classes.PKDateUtilities import PKDateUtilities
+        from pkbrokers.scripts.generate_pkl_from_ticks import download_historical_pkl
+
+        mock_get.return_value = Mock(status_code=404, content=b"")   # no plaintext on the branch any more
+        index = pd.date_range(end=pd.Timestamp(PKDateUtilities.tradingDate()), periods=260, freq="B")
+        frame = pd.DataFrame({"Open": 1.0, "High": 1.0, "Low": 1.0, "Close": 1.0, "Volume": 1}, index=index)
+        enc.return_value = {**{f"S{i}": frame for i in range(120)}, "RELIANCE": frame}
+        result, missing = download_historical_pkl(verbose=False, past_offset=2)
+        assert result is not None and len(result) == 121 and missing <= 20
+
     @patch('pkbrokers.scripts.generate_pkl_from_ticks.requests.get')
     def test_download_ticks_json_success(self, mock_get):
         """Test successful download of ticks.json."""
@@ -270,6 +286,7 @@ class TestDownloadFunctions:
             mock_ticks[str(256265 + i)] = {
                 "instrument_token": 256265 + i,
                 "trading_symbol": f"STOCK{i}",
+                "last_updated": datetime.now().isoformat(),  # is_data_fresh() needs today's timestamp
                 "ohlcv": {
                     "open": 2500.0 + i,
                     "high": 2520.0 + i,
