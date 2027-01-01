@@ -25,6 +25,7 @@ SOFTWARE.
 """
 
 import argparse
+from pkbrokers.kite.dbprovider import force_local_if_sqlite, sqlite_primary
 import logging
 import multiprocessing
 import os
@@ -250,7 +251,7 @@ def kite_history():
 
     instruments = KiteInstruments(
         api_key="kitefront", access_token=PKEnvironment().KTOKEN, 
-        local=PKEnvironment().DB_TYPE == "local"
+        local=force_local_if_sqlite(PKEnvironment().DB_TYPE) == "local"
     )
     tokens = instruments.get_or_fetch_instrument_tokens(all_columns=True)
     # Create history client with the full response object

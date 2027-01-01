@@ -125,6 +125,7 @@ jobs:
         TDU: ${{ secrets.TDU }}
         TAT: ${{ secrets.TAT }}
         PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
+        PK_DB_PROVIDER: ${{ vars.PK_DB_PROVIDER || secrets.PK_DB_PROVIDER || 'sqlite' }}
         MCU: ${{ secrets.MCU }}
         MCAP: ${{ secrets.MCAP }}
         MCL: ${{ secrets.MCL }}
@@ -411,6 +412,7 @@ jobs:
         TDU: ${{ secrets.TDU }}
         TAT: ${{ secrets.TAT }}
         PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
+        PK_DB_PROVIDER: ${{ vars.PK_DB_PROVIDER || secrets.PK_DB_PROVIDER || 'sqlite' }}
         PK_PLAN_SIGNING_KEY: ${{ secrets.PK_PLAN_SIGNING_KEY }}
         PK_PLAN_PUBLIC_KEY: ${{ secrets.PK_PLAN_PUBLIC_KEY }}
       run: |
@@ -530,6 +532,7 @@ jobs:
         TDU: ${{ secrets.TDU }}
         TAT: ${{ secrets.TAT }}
         PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
+        PK_DB_PROVIDER: ${{ vars.PK_DB_PROVIDER || secrets.PK_DB_PROVIDER || 'sqlite' }}
       run: |
         cd pkbrokers/kite/examples/
         
@@ -624,6 +627,7 @@ jobs:
         TDU: ${{ secrets.TDU }}
         TAT: ${{ secrets.TAT }}
         PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
+        PK_DB_PROVIDER: ${{ vars.PK_DB_PROVIDER || secrets.PK_DB_PROVIDER || 'sqlite' }}
         PK_PLAN_SIGNING_KEY: ${{ secrets.PK_PLAN_SIGNING_KEY }}
         PK_PLAN_PUBLIC_KEY: ${{ secrets.PK_PLAN_PUBLIC_KEY }}
       run: |
@@ -1113,6 +1117,7 @@ jobs:
         TDU: ${{ secrets.TDU }}
         TAT: ${{ secrets.TAT }}
         PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
+        PK_DB_PROVIDER: ${{ vars.PK_DB_PROVIDER || secrets.PK_DB_PROVIDER || 'sqlite' }}
         PK_PLAN_SIGNING_KEY: ${{ secrets.PK_PLAN_SIGNING_KEY }}
         PK_PLAN_PUBLIC_KEY: ${{ secrets.PK_PLAN_PUBLIC_KEY }}
       run: |
@@ -1202,6 +1207,7 @@ jobs:
         TDU: ${{ secrets.TDU }}
         TAT: ${{ secrets.TAT }}
         PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
+        PK_DB_PROVIDER: ${{ vars.PK_DB_PROVIDER || secrets.PK_DB_PROVIDER || 'sqlite' }}
         PK_PLAN_SIGNING_KEY: ${{ secrets.PK_PLAN_SIGNING_KEY }}
         PK_PLAN_PUBLIC_KEY: ${{ secrets.PK_PLAN_PUBLIC_KEY }}
       run: |
@@ -1520,6 +1526,7 @@ jobs:
         TDU: ${{ secrets.TDU }}
         TAT: ${{ secrets.TAT }}
         PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
+        PK_DB_PROVIDER: ${{ vars.PK_DB_PROVIDER || secrets.PK_DB_PROVIDER || 'sqlite' }}
         MCU: ${{ secrets.MCU }}
         MCAP: ${{ secrets.MCAP }}
         MCL: ${{ secrets.MCL }}
@@ -1680,6 +1687,7 @@ jobs:
         TDU: ${{ secrets.TDU }}
         TAT: ${{ secrets.TAT }}
         PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
+        PK_DB_PROVIDER: ${{ vars.PK_DB_PROVIDER || secrets.PK_DB_PROVIDER || 'sqlite' }}
         MCU: ${{ secrets.MCU }}
         MCAP: ${{ secrets.MCAP }}
         MCL: ${{ secrets.MCL }}
@@ -1800,6 +1808,7 @@ jobs:
         TDU: ${{ secrets.TDU }}
         TAT: ${{ secrets.TAT }}
         PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
+        PK_DB_PROVIDER: ${{ vars.PK_DB_PROVIDER || secrets.PK_DB_PROVIDER || 'sqlite' }}
         PK_PLAN_SIGNING_KEY: ${{ secrets.PK_PLAN_SIGNING_KEY }}
         PK_PLAN_PUBLIC_KEY: ${{ secrets.PK_PLAN_PUBLIC_KEY }}
       run: |

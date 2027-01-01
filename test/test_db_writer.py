@@ -1,6 +1,8 @@
 """Offline tests for pkbrokers/scripts/db_writer.py."""
 from unittest.mock import MagicMock
 
+import pytest
+
 from pkbrokers.scripts import db_writer
 
 
@@ -14,6 +16,15 @@ def test_fails_without_token(monkeypatch):
     monkeypatch.delenv("CI_PAT", raising=False)
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     assert db_writer.run(dbFactory=MagicMock()) == 1
+
+
+@pytest.fixture(autouse=True)
+def _restore_provider_env(monkeypatch):
+    """db_writer.run() sets these process-wide; register them with monkeypatch so they never leak."""
+    monkeypatch.setenv("PK_DB_PROVIDER", "")
+    monkeypatch.setenv("PK_SQLITE_WRITER", "")
+    monkeypatch.delenv("PK_DB_PROVIDER")
+    monkeypatch.delenv("PK_SQLITE_WRITER")
 
 
 def test_drains_and_closes_as_writer(monkeypatch):
@@ -34,4 +45,14 @@ def test_fails_when_no_database_restored(monkeypatch):
     monkeypatch.setenv("CI_PAT", "t")
     db = MagicMock()
     db.sqlitePath = None
+    assert db_writer.run(dbFactory=lambda: db) == 1
+
+
+def test_reports_failure_when_the_final_push_left_changes_unpublished(monkeypatch):
+    monkeypatch.setenv("PK_BACKUP_KEY", "k")
+    monkeypatch.setenv("CI_PAT", "t")
+    db = MagicMock()
+    db.sqlitePath = "/x/db"
+    db.drainWriteQueue.return_value = 0
+    db.sqliteSync._dirty = True
     assert db_writer.run(dbFactory=lambda: db) == 1

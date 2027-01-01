@@ -25,6 +25,7 @@ SOFTWARE.
 """
 
 import json
+from pkbrokers.kite.dbprovider import force_local_if_sqlite, sqlite_primary
 import os
 import pickle
 import sqlite3
@@ -115,7 +116,7 @@ class InstrumentDataManager:
         
         self.db_conn = None
         self.pickle_data = None
-        self.db_type = (PKEnvironment().DB_TYPE or "local").lower()
+        self.db_type = force_local_if_sqlite(PKEnvironment().DB_TYPE or "local").lower()
         self.logger = default_logger()
         self._pickle_data_loaded = False
         self._pickle_data = None

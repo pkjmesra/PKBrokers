@@ -26,6 +26,10 @@ def run(dbFactory=None) -> int:
         return 1
     applied = db.drainWriteQueue()  # DBManager init already drained once; this catches late arrivals
     db.close()  # flushes the publish
+    sync = getattr(db, "sqliteSync", None)
+    if getattr(sync, "_dirty", False) is True:  # the push failed: never report success for unpublished data
+        print("ERROR: the SQLite database still has unpublished changes after the push", file=sys.stderr)
+        return 1
     print(f"db_writer: applied {applied} queued statements (plus any applied at startup)")
     return 0
 

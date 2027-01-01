@@ -1,4 +1,5 @@
 import json
+from pkbrokers.kite.dbprovider import force_local_if_sqlite, sqlite_primary
 import os
 import sqlite3
 import time
@@ -28,7 +29,7 @@ class DatabaseWriterProcess:
         self.data_queue = data_queue
         self.stop_event = stop_event
         self.db_config = {
-            "type": PKEnvironment().DB_TYPE,
+            "type": force_local_if_sqlite(PKEnvironment().DB_TYPE),
             "url": PKEnvironment().TDU,
             "auth_token": PKEnvironment().TAT,
         }

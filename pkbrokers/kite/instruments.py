@@ -30,6 +30,7 @@ Kite Connect Instruments Manager
 Handles instrument data synchronization and querying from Zerodha's Kite Connect API
 """
 import csv
+from pkbrokers.kite.dbprovider import force_local_if_sqlite, sqlite_primary
 import os
 import sqlite3
 import time
@@ -167,7 +168,7 @@ class KiteInstruments:
         api_key: str,
         access_token: str,
         db_path: str = os.path.join(DEFAULT_PATH, "instrument_history.db"),
-        local=(PKEnvironment().DB_TYPE or "local").lower() != "turso",
+        local=force_local_if_sqlite(PKEnvironment().DB_TYPE or "local").lower() != "turso",
         recreate_schema=False,
     ):
         """

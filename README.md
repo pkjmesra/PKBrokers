@@ -878,3 +878,19 @@ consistency, up to ~10 minutes). Requires a released PKDevTools that contains `S
 ### Missing `data_manifest.json`
 
 If the manifest is not on the `actions-data-download` branch (404), the bot no longer gives up: it probes up to 10 days back for the newest `stock_data_base_DDMMYYYY.pkl.enc` (daily, plus the matching delta) or `intraday_stock_data_DDMMYYYY.pkl.enc` (intraday), takes the file's own date as the key date and decrypts with the stored key. It logs one line saying so. If no dated file exists either, it logs a single warning and exports only today's candles. Decryption still fails safely if the stored key does not match the file.
+
+### GitHub SQLite is the primary database (`PK_DB_PROVIDER=sqlite`)
+* With `PK_DB_PROVIDER=sqlite` **no code in PKBrokers opens a Turso connection**: the tick/instrument/history writers
+  (`databasewriter`, `threadSafeDatabase`, `datamanager`, `instruments`, `instrumentHistory`, `pkkite`) are forced to
+  the local SQLite file whatever `DB_TYPE` says (`pkbrokers/kite/dbprovider.py`), the direct Turso key read in
+  `DataSharingManager` returns nothing without any network call, and `LocalCandleDatabase.sync_from_turso` is skipped.
+  Keys are read from the restored SQLite file.
+* Workflows get the setting from the repo variable, else the secret, else `sqlite`
+  (`${{ vars.PK_DB_PROVIDER || secrets.PK_DB_PROVIDER || 'sqlite' }}`). A repository *variable* is not an environment
+  variable: a step sees it only through that expression.
+* `w0-workflow-ticks-update.yml` (PKTickBot): runs are serialized by `concurrency` (`cancel-in-progress: false`), and a
+  final `Publish database to GitHub` step (`if: always()`, retried 3 times via `scripts/db_writer.py`) must succeed before
+  the **self-trigger** runs. If publishing fails the job fails and the 24x7 chain stops on purpose rather than start the
+  next run on unpublished data. A queued run waits; GitHub keeps only one pending run per group.
+* `w5-workflow-db-backup.yml` (Turso to GitHub backup) skips itself once the variable is `sqlite`; `w6-workflow-db-writer.yml`
+  is then the single scheduled writer.

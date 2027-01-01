@@ -218,6 +218,11 @@ class LocalCandleDatabase:
         Returns:
             bool: True if sync was successful, False otherwise.
         """
+        from pkbrokers.kite.dbprovider import sqlite_primary
+
+        if sqlite_primary():
+            self.logger.info("PK_DB_PROVIDER=sqlite: skipping Turso sync, using local candle data only")
+            return False
         try:
             if turso_conn is None:
                 try:

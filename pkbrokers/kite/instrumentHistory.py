@@ -25,6 +25,7 @@ SOFTWARE.
 """
 
 import os
+from pkbrokers.kite.dbprovider import force_local_if_sqlite, sqlite_primary
 import sqlite3
 import time
 from datetime import datetime, timedelta
@@ -218,7 +219,7 @@ class KiteTickerHistory:
         )
         
         # Check if local SQLite is preferred (for faster batch operations)
-        db_type = os.environ.get("DB_TYPE", "local").lower()
+        db_type = force_local_if_sqlite(os.environ.get("DB_TYPE", "local")).lower()
         force_local = db_type == "local" or db_type == "sqlite"
         
         if force_local:

@@ -473,7 +473,14 @@ class DataSharingManager:
         )
 
     def _fetch_datakeys_turso_http(self, key_date: str = None) -> Tuple[Optional[str], Optional[str]]:
-        """Query (baseKey, paidKey) from Turso over HTTPS (works even when libsql is not installed)."""
+        """Query (baseKey, paidKey) from Turso over HTTPS (works even when libsql is not installed).
+
+        Returns ``(None, None)`` without any network call when ``PK_DB_PROVIDER=sqlite``.
+        """
+        from pkbrokers.kite.dbprovider import sqlite_primary
+
+        if sqlite_primary():
+            return None, None  # SQLite is primary: never reach out to Turso
         try:
             from PKDevTools.classes.Environment import PKEnvironment
             secrets = PKEnvironment().allSecrets or {}
