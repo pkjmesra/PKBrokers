@@ -89,7 +89,7 @@ class TestDataFallbackE2E(unittest.TestCase):
         }
         mock_get.side_effect = [
             MagicMock(status_code=404, content=b""),  # data_manifest.json: no encrypted data -> legacy plaintext fallback
-            *[MagicMock(status_code=404, content=b"") for _ in range(6)],
+            *[MagicMock(status_code=404, content=b"") for _ in range(2)],
             MagicMock(status_code=200, content=pickle.dumps(sample_data)),
         ]
         data_mgr = DataSharingManager(data_dir=self.temp_dir)
@@ -111,9 +111,9 @@ class TestDataFallbackE2E(unittest.TestCase):
         self.assertTrue(os.path.exists(file_path))
         urls = [c.args[0] for c in mock_get.call_args_list]
         self.assertIn("data_manifest.json", urls[0])       # the encrypted path is tried first
-        first_url, seventh_url = urls[1], urls[7]
+        first_url, third_url = urls[1], urls[3]
         self.assertIn("stock_data_16122026.pkl", first_url)
-        self.assertIn("stock_data_15122026.pkl", seventh_url)
+        self.assertIn("stock_data_15122026.pkl", third_url)
 
     def test_url_patterns_cover_known_locations(self):
         """Test that URL patterns cover known pkl file locations."""

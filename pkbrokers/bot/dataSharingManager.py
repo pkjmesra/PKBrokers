@@ -98,6 +98,11 @@ _holiday_cache: Optional[Dict[str, List[str]]] = None
 _holiday_cache_date: Optional[str] = None
 
 
+# The actions-data-download branch now carries only encrypted artifacts, so the
+# legacy plaintext search is a short last resort (recent trading days, the
+# canonical DDMMYYYY name only) instead of 10 days x 3 formats x 2 locations.
+PLAINTEXT_FALLBACK_DAYS = 3
+
 class DataSharingManager:
     """
     Manages data sharing between PKTickBot instances.
@@ -717,7 +722,7 @@ class DataSharingManager:
                 f"Searching dated {file_type} PKLs from last market open date "
                 f"{check_date:%Y-%m-%d}"
             )
-            for _ in range(10):
+            for _ in range(PLAINTEXT_FALLBACK_DAYS):
                 date_str_full = check_date.strftime('%d%m%Y')  # e.g., 29122025
                 # Short format without leading zero - compatible across platforms
                 day_no_zero = str(int(check_date.strftime('%d')))
@@ -726,7 +731,7 @@ class DataSharingManager:
                 date_str_yymmdd = check_date.strftime('%y%m%d')  # e.g., 251229
                 
                 # Try all date formats in both locations
-                for date_str in [date_str_full, date_str_short, date_str_yymmdd]:
+                for date_str in [date_str_full]:
                     date_file = f"{file_prefix}_{date_str}.pkl"
                     
                     # Location 1: actions-data-download/actions-data-download/

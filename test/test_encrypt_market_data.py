@@ -211,3 +211,25 @@ def test_default_db_applies_env_credentials_when_dotenv_was_not_found(monkeypatc
 
     monkeypatch.delenv("TAT")
     assert em._default_db().libsql_available is False
+
+
+def test_plaintext_fallback_is_a_short_bounded_search(tmp_path):
+    """The branch is encrypted-only now: the legacy plaintext search must stay small."""
+    from unittest.mock import patch, MagicMock
+    from pkbrokers.bot import dataSharingManager as dsm
+
+    tried = []
+
+    def fake_head(url, *a, **k):
+        tried.append(url)
+        r = MagicMock()
+        r.status_code = 404
+        return r
+
+    mgr = dsm.DataSharingManager(data_dir=str(tmp_path))
+    with patch.object(dsm.requests, "head", side_effect=fake_head), \
+         patch.object(dsm.requests, "get", side_effect=fake_head):
+        ok, _, _ = mgr._download_plaintext_from_github(file_type="daily", validate_freshness=False)
+    assert ok is False
+    # 3 trading days x 1 dated name x 2 locations, plus 2 generic names x 2 locations
+    assert 0 < len(tried) <= dsm.PLAINTEXT_FALLBACK_DAYS * 2 + 4
