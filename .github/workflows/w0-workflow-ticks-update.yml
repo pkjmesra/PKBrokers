@@ -477,6 +477,7 @@ jobs:
       # below, so the next run never starts before this run's data is committed. Runs are also serialized
       # by the `concurrency` group above (cancel-in-progress: false).
       if: always()
+      continue-on-error: true
       shell: bash
       env:
         PK_DB_PROVIDER: ${{ vars.PK_DB_PROVIDER || secrets.PK_DB_PROVIDER || 'sqlite' }}
