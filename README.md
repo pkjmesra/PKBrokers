@@ -874,3 +874,7 @@ All other jobs are read/queue-only: each committed write is applied to the job's
 as an encrypted `queue/*.enc` file; the writer applies the queue in order, idempotently, publishes a new
 generation and deletes the applied files. Other jobs see a change after the next writer run (eventual
 consistency, up to ~10 minutes). Requires a released PKDevTools that contains `SqliteWriteQueue`.
+
+### Missing `data_manifest.json`
+
+If the manifest is not on the `actions-data-download` branch (404), the bot no longer gives up: it probes up to 10 days back for the newest `stock_data_base_DDMMYYYY.pkl.enc` (daily, plus the matching delta) or `intraday_stock_data_DDMMYYYY.pkl.enc` (intraday), takes the file's own date as the key date and decrypts with the stored key. It logs one line saying so. If no dated file exists either, it logs a single warning and exports only today's candles. Decryption still fails safely if the stored key does not match the file.

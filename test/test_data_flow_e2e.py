@@ -700,3 +700,44 @@ class TestCommitPklFiles:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_encrypted_download_falls_back_to_dated_files_when_manifest_is_missing(tmp_path):
+    """A 404 manifest must not block the download: the newest dated .pkl.enc is used."""
+    import pickle
+    from datetime import datetime
+    from unittest.mock import MagicMock, patch
+
+    from PKDevTools.classes.PKDataCrypto import PKDataCrypto
+    from pkbrokers.bot import dataSharingManager as dsm
+
+    today = datetime.now()
+    dmy, ymd = today.strftime("%d%m%Y"), today.strftime("%Y-%m-%d")
+    base_key = PKDataCrypto.generateDEK()
+    blob = PKDataCrypto.encryptBytes(
+        pickle.dumps({"AAA": {"data": [[1]]}}), base_key, aad=f"{ymd}:base".encode("utf-8")
+    )
+    present = {f"stock_data_base_{dmy}.pkl.enc": blob}
+
+    def fake_get(url, **kw):
+        name = url.rsplit("/", 1)[-1]
+        if name in present:
+            return MagicMock(status_code=200, content=present[name])
+        return MagicMock(status_code=404, content=b"")
+
+    def fake_head(url, **kw):
+        return MagicMock(status_code=200 if url.rsplit("/", 1)[-1] in present else 404)
+
+    mgr = dsm.DataSharingManager.__new__(dsm.DataSharingManager)
+    mgr.logger = MagicMock()
+    mgr.data_dir = str(tmp_path)
+    mgr.get_daily_pkl_path = lambda: str(tmp_path / "daily.pkl")
+    mgr._resolve_data_keys = lambda d: (base_key, None)
+    with patch.object(dsm.requests, "get", side_effect=fake_get), patch.object(dsm.requests, "head", side_effect=fake_head):
+        ok, path, _ = mgr._download_encrypted_from_github("daily", validate_freshness=False)
+    assert ok and path
+    assert pickle.load(open(path, "rb")) == {"AAA": {"data": [[1]]}}
+
+    present.clear()
+    with patch.object(dsm.requests, "get", side_effect=fake_get), patch.object(dsm.requests, "head", side_effect=fake_head):
+        assert mgr._download_encrypted_from_github("daily", validate_freshness=False) == (False, None, 0)

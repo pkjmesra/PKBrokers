@@ -536,6 +536,39 @@ class DataSharingManager:
             self.logger.debug(f"DBManager.getDataKeys unavailable: {exc}")
         return self._fetch_datakeys_turso_http(key_date=key_date)
 
+    def _manifest_from_dated_files(self, base_url: str, file_type: str = "daily", lookback_days: int = 10) -> Optional[dict]:
+        """Rebuild a manifest from dated filenames when ``data_manifest.json`` is missing.
+
+        Probes the newest ``stock_data_base_DDMMYYYY.pkl.enc`` (daily) or
+        ``intraday_stock_data_DDMMYYYY.pkl.enc`` (intraday) within ``lookback_days``.  The key date
+        is the file's own date, which is how the producer writes the manifest.  Returns ``None``
+        when nothing is found; decryption still fails safely if the stored key does not match.
+        """
+        today = datetime.now()
+        for back in range(lookback_days + 1):
+            day = today - timedelta(days=back)
+            dmy = day.strftime("%d%m%Y")
+            base_name = f"stock_data_base_{dmy}.pkl.enc" if file_type == "daily" else f"intraday_stock_data_{dmy}.pkl.enc"
+            try:
+                probe = requests.head(f"{base_url}/{base_name}", timeout=MAX_NETWORK_TIMEOUT, allow_redirects=True)
+            except Exception as exc:
+                self.logger.debug(f"Dated file probe failed for {base_name}: {exc}")
+                continue
+            if probe.status_code != 200:
+                continue
+            manifest = {"latest_date": day.strftime("%Y-%m-%d"), "target_date_dmy": dmy}
+            if file_type == "daily":
+                manifest["base_file"] = base_name
+                delta_name = f"stock_data_delta_{dmy}.pkl.enc"
+                try:
+                    delta_probe = requests.head(f"{base_url}/{delta_name}", timeout=MAX_NETWORK_TIMEOUT, allow_redirects=True)
+                    if delta_probe.status_code == 200:
+                        manifest["delta_file"] = delta_name
+                except Exception:
+                    pass
+            return manifest
+        return None
+
     def _download_encrypted_from_github(
         self,
         file_type: str = "daily",
@@ -550,10 +583,20 @@ class DataSharingManager:
             output_path = self.get_daily_pkl_path() if file_type == "daily" else self.get_intraday_pkl_path()
             base_url = f"{PKSCREENER_RAW_BASE}/{ACTIONS_DATA_BRANCH}/actions-data-download"
             mr = requests.get(f"{base_url}/data_manifest.json", timeout=MAX_NETWORK_TIMEOUT)
-            if mr.status_code != 200:
-                self.logger.warning(f"⚠️ Could not fetch data_manifest.json (HTTP {mr.status_code})")
-                return False, None, 0
-            manifest = mr.json()
+            if mr.status_code == 200:
+                manifest = mr.json()
+            else:
+                manifest = self._manifest_from_dated_files(base_url, file_type)
+                if not manifest:
+                    self.logger.warning(
+                        f"⚠️ data_manifest.json not available (HTTP {mr.status_code}) and no dated "
+                        f"{file_type} .pkl.enc file found on the branch"
+                    )
+                    return False, None, 0
+                self.logger.info(
+                    f"data_manifest.json not available (HTTP {mr.status_code}); using the newest dated "
+                    f"{file_type} file for {manifest['target_date_dmy']}"
+                )
             latest_date = manifest.get("latest_date", "")
             target_dmy = manifest.get("target_date_dmy", "")
             if not latest_date:
