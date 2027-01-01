@@ -483,7 +483,9 @@ jobs:
         PK_DB_PROVIDER: ${{ vars.PK_DB_PROVIDER || secrets.PK_DB_PROVIDER || 'sqlite' }}
         PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
         CI_PAT: ${{ secrets.CI_PAT }}
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        # The database lives in pkjmesra/PKScreener. PKDevTools reads GITHUB_TOKEN before CI_PAT, and this
+        # job's GITHUB_TOKEN is scoped to PKBrokers, so use CI_PAT when it is set (falls back otherwise).
+        GITHUB_TOKEN: ${{ secrets.CI_PAT || secrets.GITHUB_TOKEN }}
       run: |
         for attempt in 1 2 3; do
           if python3 pkbrokers/scripts/db_writer.py; then
