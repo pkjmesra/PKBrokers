@@ -27,17 +27,29 @@ def _restore_provider_env(monkeypatch):
     monkeypatch.delenv("PK_SQLITE_WRITER")
 
 
-def test_drains_and_closes_as_writer(monkeypatch):
+def test_drains_and_closes_as_writer(monkeypatch, capsys):
     monkeypatch.setenv("PK_BACKUP_KEY", "k")
     monkeypatch.setenv("CI_PAT", "t")
     db = MagicMock()
     db.sqlitePath = "/x/db"
-    db.drainWriteQueue.return_value = 3
+    db.writeQueue.appliedTotal = 3
     assert db_writer.run(dbFactory=lambda: db) == 0
     db.drainWriteQueue.assert_called_once()
     db.close.assert_called_once()
     import os
     assert os.environ["PK_SQLITE_WRITER"] == "1" and os.environ["PK_DB_PROVIDER"] == "sqlite"
+    assert "applied 3 queued statements in total" in capsys.readouterr().out
+
+
+def test_log_total_includes_the_startup_drain(monkeypatch, capsys):
+    """DBManager init drains before run(); the total must count that startup drain too."""
+    monkeypatch.setenv("PK_BACKUP_KEY", "k")
+    monkeypatch.setenv("CI_PAT", "t")
+    db = MagicMock()
+    db.sqlitePath = "/x/db"
+    db.writeQueue.appliedTotal = 2  # 2 applied at startup, 0 by the final drain (already applied)
+    assert db_writer.run(dbFactory=lambda: db) == 0
+    assert "applied 2 queued statements in total" in capsys.readouterr().out
 
 
 def test_fails_when_no_database_restored(monkeypatch):
