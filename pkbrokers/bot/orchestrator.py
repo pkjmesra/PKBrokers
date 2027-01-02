@@ -61,6 +61,8 @@ MAX_STALE_SECONDS = 120  # 2 minutes
 MAX_REFRESH_INTERVAL = 60  # 1 minute
 KOLKATA_TZ = pytz.timezone("Asia/Kolkata")
 MAX_NETWORK_TIMEOUT = 5
+# NSE calendar: holidays, and special sessions on weekends (see PKTickOrchestrator.is_nse_trading_day)
+NSE_CALENDAR_URL = "https://raw.githubusercontent.com/pkjmesra/PKScreener/main/.github/dependencies/nse-holidays.json"
 
 class StatsCollector:
     """Dedicated process to collect and serve stats"""
@@ -234,89 +236,76 @@ class PKTickOrchestrator:
         logger = default_logger()
         logger.debug(f"Child process PID set to: {pid}")
 
-    def is_market_hours(self):
-        """Check if current time is within NSE market hours (9:15 AM to 3:30 PM IST)"""
+    def _nse_calendar_entry(self, day):
+        """Entry for ``day`` in nse-holidays.json: ``{}`` if the day is not listed, ``None`` if the calendar
+        cannot be read. Every ``CM*`` list is searched (``CM`` and the year lists such as ``CM2026``)."""
         try:
-            # Get current time in IST (UTC+5:30)
-            utc_now = datetime.now(timezone.utc)
-            ist_now = PKDateUtilities.utc_to_ist(
-                utc_dt=utc_now
-            )  # utc_now.replace(hour=utc_now.hour + 5, minute=utc_now.minute + 30)
-
-            # Market hours: 9:15 AM to 3:30 PM IST
-            market_start = dt_time(9, 14)
-            market_end = dt_time(15, 32)
-
-            # Check if within market hours
-            current_time = ist_now.time()
-            return market_start <= current_time <= market_end
-
-        except Exception as e:
-            logger = default_logger()
-            logger.debug(f"Error checking market hours: {e}")
-            return False
-
-    def is_trading_holiday(self):
-        """Check if today is a trading holiday"""
-        try:
-            # Download holidays JSON
-            response = requests.get(
-                "https://raw.githubusercontent.com/pkjmesra/PKScreener/main/.github/dependencies/nse-holidays.json",
-                timeout=10,
-            )
+            response = requests.get(NSE_CALENDAR_URL, timeout=10)
             response.raise_for_status()
-            holidays_data = response.json()
-
-            # Get current date in DD-MMM-YYYY format (e.g., 26-Jan-2025)
-            current_date = datetime.now().strftime("%d-%b-%Y")
-
-            # Check if current date is in holidays list under "CM" key
-            trading_holidays = holidays_data.get("CM", [])
-            for holiday in trading_holidays:
-                if holiday.get("tradingDate") == current_date:
-                    return True
-
-            return False
-
+            calendar = response.json()
         except Exception as e:
-            logger = default_logger()
-            logger.debug(f"Error checking trading holidays: {e}")
-            return False  # Assume not holiday if we can't check
+            default_logger().debug(f"Error reading the NSE calendar: {e}")
+            return None
+        key = day.strftime("%d-%b-%Y")  # e.g. 26-Jan-2027; day is the IST date
+        for listName, entries in calendar.items():
+            if not str(listName).startswith("CM") or not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("tradingDate") == key:
+                    return entry
+        return {}
+
+    def is_nse_trading_day(self, now_ist):
+        """Whether the NSE cash market trades on the IST date of ``now_ist``.
+
+        Weekdays trade unless listed as a holiday. Weekends trade only when listed as a special session,
+        i.e. a listed entry with a morning or evening session set (NSE opens on a few weekends a year).
+        If the calendar cannot be read, weekdays are treated as trading days and weekends as closed.
+        """
+        is_weekend = now_ist.weekday() >= 5  # Saturday=5, Sunday=6
+        entry = self._nse_calendar_entry(now_ist.date())
+        if entry is None:
+            return not is_weekend
+        if entry:  # listed: a holiday, unless it carries a special session
+            return bool(entry.get("morning_session") or entry.get("evening_session"))
+        return not is_weekend
+
+    @staticmethod
+    def _within_market_window(now_ist):
+        """True between 09:15 and 15:30 IST on ``now_ist``'s clock, whatever the weekday."""
+        market_open = now_ist.replace(hour=9, minute=15, second=0, microsecond=0)
+        market_close = now_ist.replace(hour=15, minute=30, second=0, microsecond=0)
+        return market_open <= now_ist < market_close
 
     def is_market_hours(self):
+        """True on a Monday-Friday between 09:15 and 15:30 IST. Never True on Saturday or Sunday.
+
+        Special weekend sessions are not market hours here; should_run_kite_process() handles them through
+        is_nse_trading_day(), which reads nse-holidays.json.
+        """
         try:
             now_ist = PKDateUtilities.currentDateTime()
-            market_open = now_ist.replace(hour=9, minute=15, second=0, microsecond=0)
-            market_close = now_ist.replace(hour=15, minute=30, second=0, microsecond=0)
-            return market_open <= now_ist < market_close
+            return now_ist.weekday() < 5 and self._within_market_window(now_ist)
         except Exception as e:
-            logger.error(f"is_market_hours error: {e}")
+            default_logger().error(f"is_market_hours error: {e}")
             return False
 
     def should_run_kite_process(self):
-        """Determine if kite process should run based on market hours and holidays"""
+        """Run the kite process inside market hours on a day NSE trades (see is_nse_trading_day).
+
+        A weekend is a trading day only when nse-holidays.json lists a special session for it."""
         logger = default_logger()
-        # Log current IST time
         now_ist = PKDateUtilities.currentDateTime()
         logger.info(f"should_run_kite_process called – IST: {now_ist}")
-        
-        is_holiday = self.is_trading_holiday()
-        logger.info(f"is_trading_holiday = {is_holiday}")
-        
+
         is_market = self.is_market_hours()
         logger.info(f"is_market_hours = {is_market}")
-        
-        result = (is_market and not is_holiday)
-        logger.info(f"should_run_kite_process result = {result}")
-        # Check if it's a trading holiday
-        if is_holiday:
-            return False
-
-        # Check if it's market hours
-        if not is_market:
-            return False
-
-        return True
+        # Special weekend sessions fall outside is_market_hours, so check the clock window alone here.
+        # The calendar is fetched only inside that window, not on every 30-second check.
+        in_window = self._within_market_window(now_ist)
+        is_trading_day = in_window and self.is_nse_trading_day(now_ist)
+        logger.info(f"should_run_kite_process result = {is_trading_day}")
+        return is_trading_day
 
     @staticmethod
     def run_kite_ticks(bot_token: Optional[str], ticks_file_path: Optional[str], chat_id: Optional[str], shared_stats: dict, stats_queue, child_process_ref, ws_stop_event, stop_queue):
