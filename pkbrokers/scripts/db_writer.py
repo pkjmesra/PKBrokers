@@ -9,7 +9,7 @@ import os
 import sys
 
 
-def run(dbFactory=None) -> int:
+def run(dbFactory=None, settler=None) -> int:
     os.environ["PK_DB_PROVIDER"] = "sqlite"
     os.environ["PK_SQLITE_WRITER"] = "1"
     if not (os.environ.get("PK_BACKUP_KEY") or "").strip():
@@ -25,6 +25,15 @@ def run(dbFactory=None) -> int:
         print("ERROR: SQLite provider was not initialised (no database could be restored)", file=sys.stderr)
         return 1
     db.drainWriteQueue()  # DBManager init already drained once; this catches late arrivals
+    # Payments: credit every new UTR once and report every reuse (payment_ledger). Only the writer may do this,
+    # because the writer is the single process that publishes, so claims are decided one at a time.
+    try:
+        counts = (settler or _settle_payments)(db)
+        if counts:
+            print(f"db_writer: payments {counts}")
+    except Exception as e:
+        print(f"ERROR: payment settlement failed, nothing new was credited: {e}", file=sys.stderr)
+        return 1
     keys_changed = _keys_recently_changed(db)   # sampled now: the connection is closed by the publish below
     db.close()  # flushes the publish
     sync = getattr(db, "sqliteSync", None)
@@ -39,6 +48,53 @@ def run(dbFactory=None) -> int:
         # so console users can use it straight away. Best-effort: never fails the writer run.
         _notify_keys_changed()
     return 0
+
+
+def _settle_payments(db) -> dict:
+    """Credit the open UPI claims of the Telegram bot and send the owed notices (see payment_ledger)."""
+    from datetime import datetime, timezone
+    from pkbrokers.scripts import payment_ledger
+    from PKDevTools.classes.UserSubscriptions import PKUserSusbscriptions
+    from PKDevTools.classes.Environment import PKEnvironment
+    from PKDevTools.classes.Telegram import send_message
+
+    def credit(userId, amount):
+        value = int(float(amount))
+        if value <= 0:
+            raise ValueError(f"amount {amount} is not creditable")
+        PKUserSusbscriptions.updateSubscription(
+            userID=int(userId),
+            subscription=PKUserSusbscriptions.subscriptionModelFromValue(value),
+            subValue=value,
+        )
+
+    def notify(kind, info):
+        send_payment_notice(kind, info, send_message, PKEnvironment().chat_idADMIN)
+
+    payment_ledger.ensureTables(db.conn)
+    return payment_ledger.settle(db.conn, credit=credit, notify=notify,
+                                 now=datetime.now(timezone.utc).isoformat())
+
+
+def send_payment_notice(kind, info, send, ownerId) -> None:
+    """One message per outcome. ``send(text, userID=...)`` is PKDevTools' Telegram sender. Raises on failure."""
+    last4 = str(info.get("utr", ""))[-4:]
+    if kind == "credited":
+        send("✅ <b>Payment confirmed.</b> Your PKScreener subscription is active. Tap /otp to see your plan.",
+             userID=info["userId"])
+    elif kind == "duplicate":
+        send("ℹ️ This payment was already credited to your account. Nothing was charged or credited twice.",
+             userID=info["userId"])
+    elif kind == "misuse":
+        send("⚠️ This payment has already been used on another PKScreener account, so it was <b>not</b> credited. "
+             "Each payment works only once. If this is a mistake, contact @ItsOnlyPK.", userID=info["userId"])
+        if info.get("firstUserId") is not None:
+            send(f"⚠️ Someone tried to use your payment (UTR ending {last4}) on another account. "
+                 "It was blocked; your credit is not affected.", userID=info["firstUserId"])
+        send(f"🚨 Payment reuse blocked. UTR {info.get('utr')}: claimed by {info['userId']}, "
+             f"already credited to {info.get('firstUserId')}.", userID=ownerId)
+    else:
+        raise ValueError(f"unknown notice kind {kind}")
 
 
 def _keys_recently_changed(db) -> bool:

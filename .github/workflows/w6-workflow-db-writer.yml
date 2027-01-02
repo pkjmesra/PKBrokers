@@ -22,6 +22,9 @@ jobs:
     env:
       PK_BACKUP_KEY: ${{ secrets.PK_BACKUP_KEY }}
       CI_PAT: ${{ secrets.CI_PAT }}
+      # Telegram: the writer tells users and the owner when a UPI payment is credited or its reuse is blocked.
+      TOKEN: ${{ secrets.TOKEN }}
+      chat_idADMIN: ${{ secrets.chat_idADMIN }}
       PK_DB_PROVIDER: sqlite
       PK_SQLITE_WRITER: '1'
     steps:

@@ -759,15 +759,15 @@ MIT License - see [LICENSE](LICENSE) file.
 [MADE-IN-INDIA-badge]: https://img.shields.io/badge/MADE%20WITH%20%E2%9D%A4%20IN-INDIA-orange
 [MADE-IN-INDIA]: https://en.wikipedia.org/wiki/India
 [Windows-badge]: https://img.shields.io/badge/Windows-0078D6?logo=windows&logoColor=white
-[Windows]: https://github.com/pkjmesra/pkbrokers/releases/download/0.1.20270102.82/pkkite.exe
+[Windows]: https://github.com/pkjmesra/pkbrokers/releases/download/0.1.20270101.81/pkkite.exe
 [Linux-badge_x64]: https://img.shields.io/badge/Linux(x64)-FCC624?logo=linux&logoColor=black
-[Linux_x64]: https://github.com/pkjmesra/pkbrokers/releases/download/0.1.20270102.82/pkkite_x64.bin
+[Linux_x64]: https://github.com/pkjmesra/pkbrokers/releases/download/0.1.20270101.81/pkkite_x64.bin
 [Linux-badge_arm64]: https://img.shields.io/badge/Linux(arm64)-FCC624?logo=linux&logoColor=black
-[Linux_arm64]: https://github.com/pkjmesra/pkbrokers/releases/download/0.1.20270102.82/pkkite_arm64.bin
+[Linux_arm64]: https://github.com/pkjmesra/pkbrokers/releases/download/0.1.20270101.81/pkkite_arm64.bin
 [Mac OS-badge_x64]: https://img.shields.io/badge/mac%20os(x64)-D3D3D3?logo=apple&logoColor=000000
-[Mac OS_x64]: https://github.com/pkjmesra/pkbrokers/releases/download/0.1.20270102.82/pkkite_x64.run
+[Mac OS_x64]: https://github.com/pkjmesra/pkbrokers/releases/download/0.1.20270101.81/pkkite_x64.run
 [Mac OS-badge_arm64]: https://img.shields.io/badge/mac%20os(arm64)-D3D3D3?logo=apple&logoColor=000000
-[Mac OS_arm64]: https://github.com/pkjmesra/pkbrokers/releases/download/0.1.20270102.82/pkkite_arm64.run
+[Mac OS_arm64]: https://github.com/pkjmesra/pkbrokers/releases/download/0.1.20270101.81/pkkite_arm64.run
 [GitHub release (latest by date)-badge]: https://img.shields.io/github/v/release/pkjmesra/pkbrokers
 [GitHub release (latest by date)]: https://github.com/pkjmesra/pkbrokers/releases/latest
 [pypi-badge]: https://img.shields.io/pypi/v/pkbrokers.svg?style=flat-square
@@ -874,6 +874,8 @@ All other jobs are read/queue-only: each committed write is applied to the job's
 as an encrypted `queue/*.enc` file; the writer applies the queue in order, idempotently, publishes a new
 generation and deletes the applied files. Other jobs see a change after the next writer run (eventual
 consistency, up to ~10 minutes). Requires a released PKDevTools that contains `SqliteWriteQueue`.
+
+**UPI payment ledger (`pkbrokers/scripts/payment_ledger.py`).** The Telegram bot appends a `paymentclaims` row each time a user presents a UTR that the payment emails confirm. The writer settles them after draining the queue and before publishing: the earliest open claim for a UTR is credited once (`PKUserSusbscriptions.updateSubscription`) and recorded in `paymentledger` (one row per UTR, primary key). Every later claim is `misuse` (another account) or `duplicate` (the same account). Notices are sent once each (payer, the first account and the owner for a misuse); a failed credit or notice stays open and is retried on the next run. If settlement fails the writer exits with an error and does not report success. Tests run offline against in-memory SQLite (`test/test_payment_ledger.py`).
 
 ### Missing `data_manifest.json`
 
